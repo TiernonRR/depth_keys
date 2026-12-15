@@ -14,12 +14,10 @@ import cv2
 import numpy as np
 from tqdm import tqdm
 
-# Add custom module path
-sys.path.append("/storage/home/hcoda1/3/triesenmy3/r-jmarkowitz30-0/markovids/src")
 try:
     from markovids.vid import util, io
 except ImportError:
-    print("Could not import markovids. Ensure the path is correct.")
+    print("Could not import markovids. Install the depth-keys dependencies in this environment.")
     sys.exit(1)
 
 # Configuration constants
