@@ -126,3 +126,19 @@ For data that includes a cable, such as fiber photometry recordings, use
 `DEPTHKEYS_TRANSFORM` to these files. The config supplies the depth filters and
 post-processing stages. We suggest skipping `snout` in your predictions; the
 cable nodes and skeleton files omit it.
+
+For a parallel, cable-aware estimate on synchronized Helios videos, run
+[`depth-keys recover-z`](docs/surface.rst) after 2D prediction. This path
+requires the companion `markovids.pcl.surface` module and a separately
+validated rigid transform. It writes a new HDF5 file with surface heights,
+registered coordinates and quality flags. Keep the example average
+transforms out of this path.
+
+To use a full recovery in the existing merged file, see
+[`depth-keys apply-z`](docs/apply-z.rst). Start with a new output directory.
+The raw and smoothed arrays keep their names and optical depth units.
+`z_original` records the old Z separately for each edited entry.
+Installing at the original path requires an explicit external backup.
+The staged directory includes the reference-camera TIFF when available.
+Use `markolab-segment-merge-kpms` on that directory to check the smoothed
+coordinates in floor-height units. Keep the HDF5 file for the original values.

@@ -20,4 +20,6 @@ Start with :doc:`installation`, then :doc:`configuration` and
    :caption: Use
 
    processing
+   surface
+   apply-z
    batch

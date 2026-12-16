@@ -15,6 +15,64 @@ def cli():
     pass
 
 
+@cli.command("recover-z")
+@click.argument("session", type=click.Path(exists=True, file_okay=False))
+@click.option("--transform-path", required=True, type=click.Path(exists=True, dir_okay=False),
+              help="Validated rigid camera-to-reference TOML including identity.")
+@click.option("--output", required=True, type=click.Path(dir_okay=False),
+              help="New HDF5 file outside the session. Existing files are never replaced.")
+@click.option("--node-path", type=click.Path(exists=True, dir_okay=False),
+              help="Optional ordered nodes TOML. Defaults to the SLEAP skeleton.")
+@click.option("--implant-mask", type=click.Path(exists=True, dir_okay=False),
+              help="Optional CSV with camera,node,start,stop in original AVI rows.")
+@click.option("--registration", type=click.Choice(["static", "planar", "bounded"]),
+              default="static", show_default=True)
+@click.option("--method", type=click.Choice(["quadratic", "median"]),
+              default="quadratic", show_default=True)
+@click.option("--start", type=click.IntRange(min=0), default=0, help="First AVI row.")
+@click.option("--count", type=click.IntRange(min=5), help="Rows to process. Defaults to all remaining.")
+@click.option("--version-num", type=click.IntRange(min=1), default=VERSION_NUM, show_default=True)
+@click.option("--decode-threads", type=click.IntRange(min=1), default=2, show_default=True,
+              help="FFV1 decoder threads per camera.")
+def recover_z(**options):
+    """Estimate local and registered surface height from 100 Hz Helios tracks."""
+    try:
+        from depth_keys.post_processing.recovery import recover_session
+
+        path = recover_session(**options)
+    except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Wrote {path}")
+
+
+@cli.command("apply-z")
+@click.argument("session", type=click.Path(exists=True, file_okay=False))
+@click.option("--surface", required=True, type=click.Path(exists=True, dir_okay=False),
+              help="Complete recover-z output for this recording.")
+@click.option("--output-dir", type=click.Path(file_okay=False),
+              help="Stage merged_keypoints.h5, its TOML and the reference TIFF when available.")
+@click.option("--in-place", is_flag=True,
+              help="Replace the session's merged_keypoints.h5 after verifying --backup.")
+@click.option("--backup", type=click.Path(dir_okay=False),
+              help="New backup file outside the session. Required with --in-place.")
+@click.option("--policy", type=click.Choice(["cable", "supported"]), default="cable",
+              show_default=True, help="Use likely cable repairs or every supported estimate.")
+@click.option("--min-views", type=click.IntRange(1, 3), default=1, show_default=True,
+              help="Minimum agreeing cameras for a replacement.")
+@click.option("--version-num", type=click.IntRange(min=1), default=VERSION_NUM, show_default=True)
+def apply_z_cli(**options):
+    """Apply recovered optical Z to existing raw and smoothed keypoints."""
+    try:
+        from depth_keys.post_processing.apply_z import apply_z
+
+        path, counts = apply_z(**options)
+    except (ImportError, OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Wrote {path}")
+    click.echo(f"Changed {counts[0]} raw and {counts[1]} smoothed Z values. "
+               "Originals are in z_original.")
+
+
 def slurm_params(func):
     """Add Slurm resource and command-wrapper options to a Click command."""
     # fmt: off

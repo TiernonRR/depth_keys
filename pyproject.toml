@@ -10,6 +10,10 @@ requires-python = ">=3.12,<3.14"
 
 # The Core Dependencies
 dependencies = [
+    "av>=12",
+    "h5py",
+    "sleap-io",
+    "tqdm",
     "scikit-learn",
     "numba",
     "scikit-image",
@@ -18,7 +22,7 @@ dependencies = [
     
     "sleap-nn==0.3.4",
     "markolab-cli @ git+https://github.com/markolab/markolab-cli.git",
-    "markovids @ git+https://github.com/markolab/markovids.git@main"
+    "markovids @ git+https://github.com/markolab/markovids.git@helios-surface-registration"
 ]
 
 # Optional: Tools for development (install via `pip install .[dev]`)
