@@ -36,10 +36,6 @@ def validate(config, order, cameras, t, ids):
     if not set(CORE).issubset(order):
         raise ValueError("Missing torso or ear landmarks. Use the default_cable nodes.toml")
     edges_for(config)
-    try:
-        import av  # noqa: F401
-    except ImportError as exc:
-        raise ImportError("Install the cable extra with pip install -e '.[cable]'") from exc
 
 
 def _geometry(source, cameras, meta, options):

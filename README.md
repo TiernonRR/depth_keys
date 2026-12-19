@@ -356,8 +356,10 @@ events. Check the per-view source IDs when that distinction matters.
 This option is for the three-camera, 100 Hz, 640 × 480 Helios v1 cable
 configuration. It needs undistorted, background-subtracted gray FFV1 video
 in millimeters, the quarter-mm backgrounds, timestamps including trigger
-numbers and the corresponding 13-node cable predictions. In an existing
-depth-keys environment install the extra with `python -m pip install -e '.[cable]'`.
+numbers and the corresponding 13-node cable predictions. The standard install
+includes PyAV and SciPy. If you installed an earlier version, run
+`python -m pip install -e .` once after updating. Only `--conservative-cable`
+enables the additional trajectory.
 On a **working copy** of a full session, set `SESSION` to the session folder
 and `DEPTHKEYS_INTRINSICS` to its camera intrinsics file. From the repo root run
 

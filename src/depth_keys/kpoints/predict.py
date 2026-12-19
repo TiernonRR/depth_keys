@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 import warnings
-from sleap_nn.predict import run_inference
+# from sleap_nn.predict import run_inference
 
 # Configuration constants
 PROJECT_ROOT = Path(__file__).resolve().parents[2]

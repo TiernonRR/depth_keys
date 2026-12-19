@@ -10,6 +10,7 @@ requires-python = ">=3.12,<3.14"
 
 # The Core Dependencies
 dependencies = [
+    "av>=15",
     "numpy",
     "opencv-python-headless",
     "h5py",
@@ -18,17 +19,19 @@ dependencies = [
     "scikit-learn",
     "numba",
     "scikit-image",
+    "scipy>=1.13",
     "toml",
     "click",
     
     "sleap-nn==0.3.4",
     "markolab-cli @ git+https://github.com/markolab/markolab-cli.git",
-    "markovids @ git+https://github.com/markolab/markovids.git@main"
+    # Match the URL in markolab-cli so pip resolves one Markovids source.
+    "markovids @ git+https://github.com/markolab/markovids.git"
 ]
 
-# Optional: Tools for development (install via `pip install .[dev]`)
 [project.optional-dependencies]
-cable = ["av>=15", "scipy>=1.13"]
+# Keep existing .[cable] install commands working without requesting extra packages.
+cable = []
 dev = [
     "ipykernel",
     "pytest>=8",

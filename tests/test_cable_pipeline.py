@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import av
 import h5py
 import joblib
 import numpy as np
@@ -127,7 +128,6 @@ def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_pat
     import csv
     import json
 
-    av = pytest.importorskip("av")
     frames = 72
     contact = 34
     ids = np.arange(frames, dtype=np.int64) + 305

@@ -8,6 +8,7 @@ still require review. Only review_bits == 0 may enter automatic fusion.
 import warnings
 from fractions import Fraction
 
+import av
 import cv2
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -167,8 +168,6 @@ def _window(patches, tracks, shape, thin):
 
 def _aligned_frames(path, rows):
     """Read in native AVI order, select the exact same source rows as the merge."""
-    import av
-
     valid = rows[rows >= 0]
     if np.any(np.diff(valid) <= 0) or np.any(valid >= len(rows)) or np.any(rows < -1):
         raise ValueError("Invalid cable source row mapping")

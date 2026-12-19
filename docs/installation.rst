@@ -4,7 +4,9 @@ Installation
 You need Conda, Git, access to the two Git-hosted package dependencies, and a
 Linux machine with an NVIDIA GPU for 2D inference. The repository's
 ``environment.yml`` provides Python 3.12 and FFmpeg. The package install adds
-SLEAP-NN, Markovids, and the other Python dependencies.
+SLEAP-NN, Markovids, PyAV, SciPy and the other Python dependencies.
+The same installation supports cable and cable-free recordings. Use
+``--conservative-cable`` to request the extra trajectory for cable data.
 
 Clone the repository and create the environment::
 

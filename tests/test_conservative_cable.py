@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import av
 import h5py
 import numpy as np
 import pytest
@@ -138,7 +139,6 @@ def test_temporal_guard_preserves_holes_and_cannot_jump_a_break():
 
 
 def test_actual_grayscale_rows_are_paired_both_directions(tmp_path):
-    av = pytest.importorskip("av")
     path = tmp_path / "camera.avi"
     n = 12
     with av.open(str(path), "w", format="avi") as movie:
