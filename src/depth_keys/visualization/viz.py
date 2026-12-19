@@ -110,15 +110,13 @@ def render_3d_matplotlib(merged_keys, skeleton_edges, output_path, save_name, fp
     movie_file = f"{save_name}.mp4"
     full_output_path = os.path.join(output_path, movie_file)
 
-    # Prepare data for plotting
-    plot_merged = merged_keys.copy()
-    plot_merged[..., 2] = -1 * plot_merged[..., 2] 
+    # Markovids indexes XYZ from zero and uses frame_ids only for titles.
+    # Apply the same window to poses and labels in both rendering modes.
+    plot_merged = merged_keys[burn_in:max_frames].copy()
+    plot_merged[..., 2] = -1 * plot_merged[..., 2]
     if triggers is not None:
         if len(triggers) != len(merged_keys):
             raise ValueError("One frame_id is required for each rendered pose")
-        # Markovids indexes the XYZ array from zero and uses frame_ids only
-        # as titles. Slice the poses and labels together, even after burn-in.
-        plot_merged = plot_merged[burn_in:max_frames]
         frame_ids = [f"ID {triggers[i]}   |   {title}" for i in frame_ids]
 
     print(f"Rendering 3D visualization to {full_output_path}...")

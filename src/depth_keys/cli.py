@@ -54,6 +54,9 @@ def kpoint_params(func):
     @click.option("--alignment-check", type=click.Choice(["warn", "strict", "off"]), default="warn",
                   envvar="DEPTHKEYS_ALIGNMENT_CHECK", show_envvar=True,
                   help="Check timing and registration of 3D camera views. Strict mode withholds suspect merges.")
+    @click.option("--frame-id-qc", type=click.Choice(["strict", "relaxed"]), default="strict",
+                  allow_from_autoenv=False, show_default=True,
+                  help="Keep trigger checks strict for external sync. Relaxed mode preserves recorded IDs, flags unreliable triggers and excludes verified repeated camera frames. Add --correct-camera-timing to realign delayed observations.")
     @click.option("--correct-camera-timing", is_flag=True, allow_from_autoenv=False,
                   help="Pair one non-reference view when clocks and motion agree. Preserve the reference frame_id and clock. Log signed shifts in the merged TOML.")
     @click.option("--conservative-cable", is_flag=True, allow_from_autoenv=False,
@@ -64,6 +67,10 @@ def kpoint_params(func):
     # fmt: on
     def wrapper(*args, **kwargs):
         """Forward the Click options and arguments to the wrapped command."""
+        if kwargs.get("frame_id_qc") == "relaxed" and (
+            not kwargs["compute_3d"] or kwargs["alignment_check"] == "off"
+        ):
+            raise click.UsageError("--frame-id-qc relaxed requires --compute-3d and alignment checks.")
         if kwargs.get("correct_camera_timing") and (
             not kwargs["compute_3d"] or kwargs["alignment_check"] == "off"
         ):
@@ -105,6 +112,7 @@ def create_kpoint_batch(chk_dir,
                         compute_2d,
                         compute_3d,
                         alignment_check,
+                        frame_id_qc,
                         correct_camera_timing,
                         conservative_cable,
                         render,
@@ -140,6 +148,7 @@ def create_kpoint_batch(chk_dir,
         compute_2d: Whether to request 2D inference.
         compute_3d: Whether to request 3D conversion.
         alignment_check: Quality policy for multiview 3D processing.
+        frame_id_qc: Whether to require synchronized acquisition trigger numbers.
         correct_camera_timing: Request a checked single-camera adjustment during merge.
         conservative_cable: Add a conservative trajectory beside the standard merge.
         render: Whether to request visualizations.
@@ -177,6 +186,8 @@ def create_kpoint_batch(chk_dir,
     if compute_3d:
         param_dct["--compute-3d"] = None
         param_dct["--alignment-check"] = alignment_check
+        if frame_id_qc != "strict":
+            param_dct["--frame-id-qc"] = frame_id_qc
         if correct_camera_timing:
             param_dct["--correct-camera-timing"] = None
     if conservative_cable:
@@ -237,7 +248,8 @@ def create_kpoint_batch(chk_dir,
         iscomplete = check_directory(subdir, version_num=VERSION_NUM) # check what artefacts have been generated
 
         needs_2d = compute_2d and (force or not iscomplete["2d"])
-        needs_3d = compute_3d and (force or correct_camera_timing or conservative_cable or not iscomplete["3d"] or needs_2d)
+        needs_3d = compute_3d and (force or frame_id_qc == "relaxed" or correct_camera_timing
+                                   or conservative_cable or not iscomplete["3d"] or needs_2d)
         needs_render = render and (force or conservative_cable or not iscomplete["render"] or needs_3d)
 
         if not any((needs_2d, needs_3d, needs_render)):
@@ -261,6 +273,7 @@ def create_kpoint_batch(chk_dir,
         if not needs_3d:
             session_params.pop("--compute-3d", None)
             session_params.pop("--alignment-check", None)
+            session_params.pop("--frame-id-qc", None)
             session_params.pop("--correct-camera-timing", None)
         if not needs_render:
             session_params.pop("--render", None)
@@ -302,6 +315,7 @@ def compute_keypoints(
     compute_2d,
     compute_3d,
     alignment_check,
+    frame_id_qc,
     correct_camera_timing,
     conservative_cable,
     render,
@@ -325,6 +339,7 @@ def compute_keypoints(
         compute_2d: Whether to run SLEAP inference.
         compute_3d: Whether to convert and register keypoints.
         alignment_check: Quality policy for multiview 3D processing.
+        frame_id_qc: Whether to require synchronized acquisition trigger numbers.
         correct_camera_timing: Request a checked single-camera adjustment during merge.
         conservative_cable: Add a conservative trajectory beside the standard merge.
         render: Whether to render keypoint videos.
@@ -358,6 +373,7 @@ def compute_keypoints(
         compute_2d=compute_2d,
         compute_3d=compute_3d,
         alignment_check=alignment_check,
+        frame_id_qc=frame_id_qc,
         correct_camera_timing=correct_camera_timing,
         conservative_cable=conservative_cable,
         render=render,

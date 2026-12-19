@@ -6,6 +6,24 @@ import numpy as np
 import toml
 from pathlib import Path
 
+
+def reference_labels(h5):
+    """Disambiguate repeated triggers in movies without relabeling rows as triggers."""
+    triggers = h5["frame_id"][:] if "frame_id" in h5 else None
+    if "frame_id_affected" in h5 and h5["frame_id_affected"][:].any():
+        rows = h5["reference_row"][:]
+        if not np.array_equal(rows, np.arange(len(rows))):
+            raise ValueError("Invalid reference_row in the merged keypoints")
+        if triggers is None:
+            return np.array([f"unavailable | row {i}" for i in rows])
+        if triggers.shape != rows.shape:
+            raise ValueError("Expected one trigger per reference row")
+        return np.array([f"{value} | row {i}" for i, value in enumerate(triggers)])
+    if triggers is None:
+        raise ValueError("Missing frame_id for the paired trajectories")
+    return triggers
+
+
 def load_external_module(file_path, module_name="keypoint_processor"):
     """Load a Python module from a file and register it in ``sys.modules``.
 

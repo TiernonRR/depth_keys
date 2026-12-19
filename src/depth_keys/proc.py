@@ -76,6 +76,7 @@ def process_directory(
     alignment_check="warn",
     correct_camera_timing=False,
     conservative_cable=False,
+    frame_id_qc="strict",
 ):
     """Run selected keypoint and visualization stages for a session directory.
 
@@ -100,6 +101,7 @@ def process_directory(
         force: Whether to regenerate existing 2D and 3D files for selected stages.
         output_dirs: Optional overrides for keypoint directory names.
         alignment_check: Multiview check policy passed to the 3D stage.
+        frame_id_qc: Trigger policy, separate from camera alignment checks.
         correct_camera_timing: Align one camera to the unchanged timeline during merge.
         conservative_cable: Add the optional Helios cable trajectory.
     """
@@ -149,6 +151,7 @@ def process_directory(
             registration_config_path=registration_config_path,
             force=force,
             alignment_check=alignment_check,
+            frame_id_qc=frame_id_qc,
             correct_camera_timing=correct_camera_timing,
             conservative_cable=conservative_cable,
         )

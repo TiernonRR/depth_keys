@@ -86,6 +86,7 @@ def test_compute_keypoints_loads_nodes_and_forwards_all_options(tmp_path, monkey
         "reference_camera": "cam", "node_names": ["snout", "tail_tip"],
         "compute_2d": True, "compute_3d": True, "render": True, "force": True, "version_num": 1,
         "alignment_check": "warn",
+        "frame_id_qc": "strict",
         "correct_camera_timing": False,
         "conservative_cable": False,
     }]

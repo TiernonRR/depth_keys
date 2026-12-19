@@ -22,6 +22,8 @@ import numpy as np
 import tifffile
 import toml
 
+from . import repeats
+
 DEFAULTS = {
     "max_skew_ms": 6.0,
     "max_median_reprojection_px": 8.0,
@@ -76,8 +78,12 @@ def _max_run(mask):
     return int((np.flatnonzero(edge == -1) - np.flatnonzero(edge == 1)).max(initial=0))
 
 
-def check_clock(path, cameras, reference, report, *, pairing=None):
+def check_clock(path, cameras, reference, report, *, pairing=None, frame_id_qc="strict",
+                camera_files=None, correct_camera_timing=False):
     """Return the original timeline and valid intervals. Defer skew alerts for pairing."""
+    if frame_id_qc not in ("strict", "relaxed"):
+        raise ValueError("frame_id_qc must be strict or relaxed")
+    relaxed = frame_id_qc == "relaxed"
     issues = report["issues"]
     keys = ("frame_id", "frame_index", "device_timestamp", "system_timestamp")
     tolerance = report["limits"]["max_skew_ms"]
@@ -96,7 +102,9 @@ def check_clock(path, cameras, reference, report, *, pairing=None):
     steps = {}
     frame_ids = {}
     system = {}
+    devices, indices_by_camera, host_issues = {}, {}, {}
     alerts = {}
+    verified = {}
     details = report["timing"] = {}
     for name in cameras:
         record = details[name] = {}
@@ -109,29 +117,46 @@ def check_clock(path, cameras, reference, report, *, pairing=None):
             increments = np.diff(ids)
             bad = np.flatnonzero(increments <= 0) + 1
             if len(bad):
-                invalid.append((int(bad[0]), f"{name} has repeated or reversed frame IDs"))
+                if not relaxed:
+                    invalid.append((int(bad[0]), f"{name} has repeated or reversed frame IDs"))
                 record["first_invalid_id_row"] = int(bad[0])
                 record["invalid_id_steps"] = int(len(bad))
             record["skipped_ids"] = int(np.maximum(0, increments - 1).sum())
             steps[name] = increments
-            good &= increments == 1
-        else:
+            if not relaxed:
+                good &= increments == 1
+        elif not relaxed:
             issues.append(f"{name} has no frame_id column")
         key = str((name, "frame_index"))
         if key in columns:
             indices = np.asarray(columns[key], dtype=np.int64)
+            indices_by_camera[name] = indices
             bad = np.flatnonzero(np.diff(indices) <= 0) + 1
             if len(bad):
-                invalid.append(
-                    (int(bad[0]), f"{name} has repeated or reversed source frame indices")
-                )
                 record["first_invalid_index_row"] = int(bad[0])
                 record["invalid_index_steps"] = int(len(bad))
-                good[bad - 1] = False
+                if (relaxed and pairing is not None and camera_files is not None
+                        and np.any(np.diff(indices) == 0)):
+                    clock = []
+                    for field in ("device_timestamp", "system_timestamp"):
+                        column = str((name, field))
+                        clock.append(_number(columns[column], column) if column in columns else None)
+                    verified[name] = repeats.verify(
+                        name, camera_files[name], indices, frame_ids.get(name), *clock,
+                        t, tolerance, correct=correct_camera_timing,
+                    )
+                    record.update(verified_repeats=int(len(bad)),
+                                  max_continuous_drift_ms=verified[name].drift_ms)
+                else:
+                    invalid.append(
+                        (int(bad[0]), f"{name} has repeated or reversed source frame indices")
+                    )
+                    good[bad - 1] = False
         key = str((name, "device_timestamp"))
         if key in columns:
             raw = _number(columns[key], key)
-            if (np.diff(raw) <= 0).any():
+            devices[name] = raw
+            if name not in verified and (np.diff(raw) <= 0).any():
                 issues.append(f"{name} device timestamps do not advance")
                 good &= np.diff(raw) > 0
             # Different hardware clocks can have unrelated starting values.
@@ -139,22 +164,29 @@ def check_clock(path, cameras, reference, report, *, pairing=None):
             jumps = np.abs(np.diff(drift)) > tolerance
             record["device_interval_mismatches"] = int(jumps.sum())
             record["max_abs_drift_ms"] = float(np.max(np.abs(drift)))
-            if jumps.any() or record["max_abs_drift_ms"] > tolerance:
+            if name not in verified and (jumps.any() or record["max_abs_drift_ms"] > tolerance):
                 issues.append(
                     f"{name} elapsed device time diverges from the row clock "
                     f"by up to {record['max_abs_drift_ms']:.2f} ms"
                 )
-            good &= ~jumps
+            if name not in verified:
+                good &= ~jumps
         key = str((name, "system_timestamp"))
         if key in columns:
             system[name] = _number(columns[key], key)
             advancing = np.diff(system[name]) > 0
             record["nonincreasing_system_steps"] = int((~advancing).sum())
+            if name in verified:
+                advancing |= verified[name].repeated[1:]
             if not advancing.all():
-                issues.append(f"{name} system timestamps do not advance")
+                host_issues[name] = f"{name} system timestamps do not advance"
+                issues.append(host_issues[name])
                 good &= advancing
         else:
             issues.append(f"{name} has no system_timestamp column. Clock offset is unverified")
+    # Compare only fresh observations at the same slot. A missing camera
+    # contributes no value to the clock estimates.
+    aligned = {c: verified[c].take(s) if c in verified else s for c, s in system.items()}
     for name in cameras:
         if name == reference:
             continue
@@ -164,14 +196,17 @@ def check_clock(path, cameras, reference, report, *, pairing=None):
             record["unequal_steps"] = len(bad)
             if len(bad):
                 record["first_unequal_row"] = int(bad[0])
-                issues.append(
-                    f"{name} frame IDs advance differently at {len(bad)} intervals "
-                    f"starting at AVI row {bad[0]}"
-                )
+                if not relaxed:
+                    issues.append(
+                        f"{name} frame IDs advance differently at {len(bad)} intervals "
+                        f"starting at AVI row {bad[0]}"
+                    )
         if name in system and reference in system:
-            diff = system[name] - system[reference]
-            offset = float(np.median(diff))
-            p95 = float(np.percentile(np.abs(diff), 95))
+            diff = aligned[name] - aligned[reference]
+            if not np.isfinite(diff).any():
+                raise ValueError("No shared system times to check camera timing")
+            offset = float(np.nanmedian(diff))
+            p95 = float(np.nanpercentile(np.abs(diff), 95))
             outside = np.abs(diff) * 1000 > tolerance
             record.update(
                 median_skew_ms=offset * 1000,
@@ -186,11 +221,32 @@ def check_clock(path, cameras, reference, report, *, pairing=None):
                     f"{offset * 1000:+.2f} ms (95th absolute percentile {p95 * 1000:.2f} ms, "
                     f"{record['skewed_rows']} rows over {tolerance:g} ms)"
                 )
+    unreliable = set(frame_ids) != set(cameras) or any(
+        info.get("invalid_id_steps") or info.get("unequal_steps") for info in details.values()
+    )
+    if relaxed and unreliable:
+        if set(indices_by_camera) != set(cameras) or set(devices) != set(cameras):
+            raise ValueError("Relaxing frame IDs requires frame indices and device clocks for every view")
+        # Do not let corrupted trigger labels create artificial breaks in movement.
+        # Real gaps in recording time and source frame indices remain barriers.
+        for name, values in indices_by_camera.items():
+            if name in verified:
+                # A verified hole in one view is not a gap in the other cameras.
+                aligned_indices = verified[name].take(values.astype(float))
+                step = np.diff(aligned_indices)
+                good &= ~np.isfinite(step) | (step == 1)
+            else:
+                good &= np.diff(values) == 1
+        LOG.warning("Unreliable frame IDs. Use reference_row within this session, not external trigger joins.")
+    elif relaxed:
+        good &= steps[reference] == 1
     report["discontinuous_intervals"] = int((~good).sum())
     if pairing is None or invalid:
         issues.extend(alerts.values())
     else:
-        pairing.update(system=system, alerts=alerts, frame_ids=frame_ids)
+        pairing.update(system=system, aligned=aligned, repeats=verified, alerts=alerts, frame_ids=frame_ids,
+                       devices=devices, indices=indices_by_camera, host_issues=host_issues,
+                       frame_id_qc=frame_id_qc, unreliable_ids=unreliable)
     if invalid:
         report["first_invalid_row"] = min(invalid)[0]
         raise ValueError(
@@ -199,7 +255,7 @@ def check_clock(path, cameras, reference, report, *, pairing=None):
     return t, good
 
 
-def check_motion(ref_xy, other_xy, good, *, radius=8, step=5, probe=None):
+def check_motion(ref_xy, other_xy, good, *, radius=8, step=5, probe=None, all_pairs=False):
     """Compare displacement vectors on the same uninterrupted points for every lag.
 
     Positive offsets select a later row of the other camera. A stationary
@@ -230,9 +286,12 @@ def check_motion(ref_xy, other_xy, good, *, radius=8, step=5, probe=None):
     r, k = np.where(allowed[:, None] & overlap & np.isfinite(x[-lo:-hi]).all(-1))
     if len(r) < 30 or np.unique(r).size < 10:
         return None
-    # Bound the cost on long movies. Use the same evenly spaced pairs for all shifts.
-    sample = np.linspace(0, len(r) - 1, min(len(r), 100000), dtype=int)
-    r, k = r[sample] - lo, k[sample]
+    # Keep support identical across all lags. Sparse exclusions can change
+    # which outliers land on the sampling grid, so use every pair for those runs.
+    if not all_pairs and len(r) > 100000:
+        sample = np.linspace(0, len(r) - 1, 100000, dtype=int)
+        r, k = r[sample], k[sample]
+    r = r - lo
     a = x[r, k]
     a = a - a.mean(0)
     power = np.sum(a * a)
@@ -288,7 +347,7 @@ def plan_pairing(views, intrinsics, good, report, pairing, *, requested):
     n = report["rows"]
     dt = report["median_interval_ms"]
     tol = report["limits"]["max_skew_ms"]
-    system, alerts = pairing["system"], pairing["alerts"]
+    system, alerts = pairing["aligned"], pairing["alerts"]
     log = report["time_alignment"] = dict(
         schema=1,
         requested=requested,
@@ -333,9 +392,10 @@ def plan_pairing(views, intrinsics, good, report, pairing, *, requested):
 
     if not requested:
         return None
-    if set(system) != set(views) or any("skipped_ids" not in r for r in timing.values()):
+    strict_ids = pairing.get("frame_id_qc", "strict") == "strict"
+    if set(system) != set(views) or (strict_ids and any("skipped_ids" not in r for r in timing.values())):
         return decline("Need frame IDs and system timestamps for every view.")
-    if any(r.get("unequal_steps") for r in timing.values()):
+    if strict_ids and any(r.get("unequal_steps") for r in timing.values()):
         return decline("Frame IDs do not advance together.")
     if not alerts:
         log.update(status="within_tolerance")
@@ -355,7 +415,15 @@ def plan_pairing(views, intrinsics, good, report, pairing, *, requested):
     segment = np.r_[0, np.cumsum(~good)]
     src = idx.clip(0, n - 1)
     eligible = inside & (segment == segment[src])
-    skew_ms = 1000 * (system[name][src] - system[ref])
+    anchor = system[ref].copy()
+    if pairing["repeats"]:
+        # When the reference exposure is absent, use another unshifted
+        # camera for this skew check only. Never replace the stored clock.
+        for other in system:
+            if other not in (name, ref):
+                anchor = np.where(np.isfinite(anchor), anchor, system[other])
+        eligible &= np.isfinite(anchor) & np.isfinite(system[name][src])
+    skew_ms = 1000 * (system[name][src] - anchor)
     keep = eligible & (np.abs(skew_ms) <= tol)
     if (
         keep.sum() < log["min_match_fraction"] * n
@@ -366,7 +434,7 @@ def plan_pairing(views, intrinsics, good, report, pairing, *, requested):
     tracks = [
         _image_tracks(views[c], intrinsics[c], np.eye(3), intrinsics[ref]) for c in (ref, name)
     ]
-    motion = check_motion(*tracks, good, radius=9, probe=shift)
+    motion = check_motion(*tracks, good, radius=9, probe=shift, all_pairs=bool(pairing["repeats"]))
     if motion is None:
         return decline("Insufficient shared movement to confirm the clock offset.")
     log["motion_before"] = motion
@@ -390,7 +458,7 @@ def plan_pairing(views, intrinsics, good, report, pairing, *, requested):
         applied_offset_rows=shift,
         nominal_offset_ms=shift * dt,
         observation_shift_rows=-shift,
-        observation_shift_ms=-1000 * float(np.median(system[name][idx[keep]] - system[name][keep])),
+        observation_shift_ms=-1000 * float(np.nanmedian(system[name][idx[keep]] - system[name][keep])),
         matched_rows=int(keep.sum()),
         withheld_rows=int((~keep).sum()),
         withheld_output_ranges=edges.tolist(),
@@ -401,7 +469,105 @@ def plan_pairing(views, intrinsics, good, report, pairing, *, requested):
     return np.where(keep, idx, -1)
 
 
-def _stage_pairing(source, folder, stage, views, name, idx):
+def _isolated_reversal(event, pairing, timing, idx, good):
+    """Require an isolated bad host sample inside an already excluded pairing window."""
+    camera = event["camera"]
+    if (idx is None or not timing["requested"] or not timing["applied"]
+            or timing["camera"] != camera or camera == timing["reference_camera"]
+            or event["step_ms"] >= 0):
+        return False
+    start, stop = event["output_start"], event["output_stop"]
+    n = len(idx)
+    # Both endpoints of the bad host step and every match across it must
+    # already be absent. The pairs directly before and after must be valid.
+    if (start < 1 or stop >= n or idx[start - 1] < 0 or idx[stop] < 0
+            or np.any(idx[start:stop] != -1)):
+        return False
+    lo, hi = min(start - 1, idx[start - 1]), max(stop, idx[stop])
+    i = event["source_row"]
+    if not lo < i <= hi or np.count_nonzero(~good[lo:hi]) != 1:
+        return False
+    if any(plan.late[lo:hi + 1].any() for plan in pairing.get("repeats", {}).values()):
+        # The independent raw-clock test below requires an unambiguous local timeline.
+        return False
+    for name in timing["cameras"]:
+        for field in ("frame_ids", "indices", "devices"):
+            values = pairing[field].get(name)
+            if values is None:
+                return False
+            steps = np.diff(values[lo:hi + 1])
+            if field == "devices":
+                if np.any(abs(steps * 1000 - timing["median_interval_ms"]) > timing["max_skew_ms"]):
+                    return False
+            elif not np.all(steps == 1):
+                return False
+    # Only one host observation may disagree with the reference locally.
+    # Check the raw times, including rows masked by the continuity barrier.
+    offset = timing["cameras"][camera]["applied_offset_rows"]
+    ref = pairing["system"][timing["reference_camera"]]
+    src = pairing["system"][camera]
+    skew = 1000 * (src[start + offset:stop + offset] - ref[start:stop])
+    outliers = np.flatnonzero(np.abs(skew) > timing["max_skew_ms"]) + start + offset
+    if len(outliers) != 1 or outliers[0] not in (i - 1, i):
+        return False
+    event["outlier_source_row"] = int(outliers[0])
+    return True
+
+
+def _audit_host_clock(report, pairing, idx, good):
+    """Annotate the output timeline after spatial QC, without changing the pairing."""
+    timing = report["time_alignment"]
+    n = timing["rows"]
+    events = []
+    affected = np.zeros(n, dtype=bool)
+    ref_ids = pairing["frame_ids"].get(timing["reference_camera"])
+    incomplete = len(pairing["system"]) != len(timing["cameras"])
+    for camera in pairing["host_issues"]:
+        host = pairing["system"][camera]
+        offset = timing["cameras"][camera]["applied_offset_rows"]
+        abnormal = np.diff(host) <= 0
+        if camera in pairing["repeats"]:
+            abnormal &= ~pairing["repeats"][camera].repeated[1:]
+        for row in np.flatnonzero(abnormal) + 1:
+            i = int(row)
+            # Project the two source rows i-1 and i onto the reference
+            # timeline, including any pairing that crosses this clock break.
+            start = max(0, min(i, i - 1 - offset))
+            stop = min(n, max(i, i + 1 - offset))
+            event = dict(camera=camera, source_row=i, step_ms=float(1000 * (host[i] - host[i - 1])),
+                         output_start=start, output_stop=stop)
+            if camera in pairing["frame_ids"]:
+                event["source_frame_id"] = int(pairing["frame_ids"][camera][i])
+            if camera in pairing["devices"]:
+                device = pairing["devices"][camera]
+                event["device_step_ms"] = float(1000 * (device[i] - device[i - 1]))
+            if ref_ids is not None:
+                event.update(first_frame_id=int(ref_ids[start]), last_frame_id=int(ref_ids[stop - 1]))
+            event["isolated"] = _isolated_reversal(event, pairing, timing, idx, good)
+            affected[start:stop] = True
+            events.append(event)
+
+    status = "unavailable" if incomplete else "clean"
+    if events:
+        status = "review"
+        # A different camera, a duplicate, a failed motion/registration check,
+        # or even one uncontained event leaves the original strict failure intact.
+        issue = pairing["host_issues"].get(timing.get("camera"))
+        if (not incomplete and issue is not None and len(pairing["host_issues"]) == 1
+                and report["issues"] == [issue] and all(e["isolated"] for e in events)):
+            report["issues"].remove(issue)
+            status = "isolated_reversal"
+            LOG.warning("Isolated host clock reversal on %s. Excluded this view on %d rows. "
+                        "See time_alignment.host_clock and host_clock_affected.",
+                        timing["camera"], affected.sum())
+    timing["host_clock"] = dict(
+        schema=1, status=status, event_count=len(events), affected_rows=int(affected.sum()),
+        flag_dataset="host_clock_affected", events=events,
+    )
+    return affected
+
+
+def _stage_pairing(source, folder, stage, views, maps):
     """Supply an isolated set of merge inputs. The original caches stay in AVI order."""
     original = source / "_proc" / folder
     target = stage.resolve() / "paired"
@@ -409,11 +575,10 @@ def _stage_pairing(source, folder, stage, views, name, idx):
     for cam in views:
         shutil.copyfile(original / (cam + ".toml"), target / (cam + ".toml"))
         filename = cam + ".pkl.gz"
-        if cam == name:
+        idx = maps[cam]
+        if not np.array_equal(idx, np.arange(len(idx))):
             # Shift the complete (x, y, local height, score) observation for every node.
-            paired = np.full_like(views[cam], np.nan)
-            valid = idx >= 0
-            paired[valid] = views[cam][idx[valid]]
+            paired = repeats.remap(views[cam], idx)
             joblib.dump(paired, target / filename)
             views[cam] = paired
         else:
@@ -635,7 +800,8 @@ def check_registration(
             base = p
             tracks = xy
             continue
-        motion = check_motion(tracks, xy, good)
+        complete = report.get("time_alignment", {}).get("repeated_frames", {}).get("event_count", 0)
+        motion = check_motion(tracks, xy, good, all_pairs=bool(complete))
         record = results[name] = {"motion": motion}
         if motion is not None:
             lag = motion["shift_rows"]
@@ -732,7 +898,47 @@ def _screen_supplied(path, views, source, intrinsics, distortion, good, report, 
     return None
 
 
-def _write_triggers(path, cameras, timing, frame_ids, idx):
+def _ranges(mask):
+    return np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2).tolist()
+
+
+def _trigger_flags(timing, cameras, frame_ids, rows, mode):
+    """Flag counter resets and disagreement without inventing any hardware trigger."""
+    n = timing["rows"]
+    # Camera counters may have different origins. Compare changes since row zero.
+    relative = {c: ids - ids[0] for c, ids in frame_ids.items()}
+    flags = np.zeros(n, dtype=bool)
+    # A late counter does not get to outvote a camera that stayed on time.
+    late = {c: np.zeros(n, bool) for c in cameras}
+    for event in timing["repeated_frames"]["events"]:
+        late[event["camera"]][event["source_row"]:event["missing_slot"] + 1] = True
+    trusted = sum(~late[c] for c in relative)
+    for name, mapping in zip(cameras, rows, strict=True):
+        info = timing["cameras"][name]
+        if name not in frame_ids:
+            bad = np.ones(n, dtype=bool)
+        else:
+            matches = sum(~late[c] & (relative[name] == values) for c, values in relative.items())
+            bad = late[name] | (matches * 2 <= trusted)
+            bad[1:] |= np.diff(frame_ids[name]) <= 0
+        info["frame_id_issue_source_ranges"] = _ranges(bad)
+        # Mark the original label and any output receiving that source observation.
+        flags |= bad
+        used = mapping >= 0
+        flags[used] |= bad[mapping[used]]
+    status = "clean" if not flags.any() else "unreliable"
+    if len(frame_ids) != len(cameras):
+        status = "missing"
+    timing["frame_id_qc"] = dict(
+        schema=1, mode=mode, status=status, affected_rows=int(flags.sum()),
+        affected_output_ranges=_ranges(flags), flag_dataset="frame_id_affected",
+        row_dataset="reference_row",
+    )
+    return flags
+
+
+def _write_triggers(path, cameras, timing, frame_ids, maps, host_affected, frame_id_qc,
+                    repeat_affected):
     """Retain the acquisition trigger of each output row and each contributing view.
 
     The trigger is neither the video row nor a rounded timestamp. Do not
@@ -740,12 +946,7 @@ def _write_triggers(path, cameras, timing, frame_ids, idx):
     """
     ref = timing["reference_camera"]
     n = timing["rows"]
-    rows = np.tile(np.arange(n, dtype=np.int64), (len(cameras), 1))
-    if idx is not None:
-        camera = timing["camera"]
-        if camera == ref:
-            raise ValueError("Cannot shift the reference camera")
-        rows[cameras.index(camera)] = idx
+    rows = np.stack([maps[name] for name in cameras])
     ids = np.full_like(rows, -1)
     for v, camera in enumerate(cameras):
         info = timing["cameras"][camera]
@@ -763,7 +964,20 @@ def _write_triggers(path, cameras, timing, frame_ids, idx):
         source_frame_id_dataset="source_frame_id",
         missing_source=-1,
     )
+    id_mask = _trigger_flags(timing, cameras, frame_ids, rows, frame_id_qc)
     with h5py.File(path, "r+") as h:
+        repeats.write(h, timing, rows, cameras, repeat_affected)
+        h["reference_row"] = np.arange(n, dtype=np.int64)
+        h["reference_row"].attrs["camera"] = ref
+        id_flags = h.create_dataset("frame_id_affected", data=id_mask, compression="lzf")
+        for key in ("mode", "status", "affected_rows"):
+            id_flags.attrs[key] = timing["frame_id_qc"][key]
+        id_flags.attrs["reference_camera"] = ref
+        clock = timing["host_clock"]
+        mask = h.create_dataset(clock["flag_dataset"], data=host_affected, compression="lzf")
+        for key in ("status", "event_count", "affected_rows"):
+            mask.attrs[key] = clock[key]
+        mask.attrs["reference_camera"] = ref
         if ref in frame_ids:
             timing["reference_frame_id_dataset"] = "frame_id"
             h["frame_id"] = frame_ids[ref]
@@ -834,11 +1048,15 @@ def _publish_report(directory, report):
 
 def checked_registration(
     register, config_path, session, videos, mode, *, correct_camera_timing=False,
-    conservative_cable=False, **kwargs
+    conservative_cable=False, frame_id_qc="strict", **kwargs
 ):
     """Check a supplied registration first, refitting once on supported three-view rigs."""
     if mode not in ("warn", "strict", "off"):
         raise ValueError("alignment_check must be warn, strict or off")
+    if frame_id_qc not in ("strict", "relaxed") or (
+        frame_id_qc == "relaxed" and (mode == "off" or len(videos) < 2)
+    ):
+        raise ValueError("frame_id_qc must be strict or relaxed with checked multiview registration")
     if type(correct_camera_timing) is not bool or (
         correct_camera_timing and (mode == "off" or len(videos) < 2)
     ):
@@ -862,7 +1080,7 @@ def checked_registration(
 
     directory.mkdir(exist_ok=True, parents=True)
     source = Path(session)
-    report = dict(schema=1, policy=mode, published=False, status="failed", issues=[])
+    report = dict(schema=1, policy=mode, frame_id_qc=frame_id_qc, published=False, status="failed", issues=[])
     try:
         config = toml.load(config_path)
         cameras = [Path(v).stem for v in videos]
@@ -885,7 +1103,9 @@ def checked_registration(
         )
         pairing = {}
         t, good = check_clock(
-            source / "_proc/timestamps.txt", cameras, ref, report, pairing=pairing
+            source / "_proc/timestamps.txt", cameras, ref, report, pairing=pairing,
+            frame_id_qc=frame_id_qc, camera_files=dict(zip(cameras, videos, strict=True)),
+            correct_camera_timing=correct_camera_timing,
         )
         views, order = _load_views(
             source,
@@ -897,9 +1117,12 @@ def checked_registration(
         if conservative_cable:
             from . import cable
 
-            cable.validate(config, order, cameras, t, pairing["frame_ids"])
+            cable.validate(config, order, cameras, t, pairing["frame_ids"],
+                           relaxed=frame_id_qc == "relaxed")
         cols = [order.index(k) for k in report["nodes"]]
         fit_views = {c: v[:, cols] for c, v in views.items()}
+        for name, plan in pairing["repeats"].items():
+            fit_views[name] = plan.take(fit_views[name])
         idx = plan_pairing(
             fit_views,
             kwargs["intrinsics_matrix"],
@@ -909,18 +1132,20 @@ def checked_registration(
             requested=correct_camera_timing,
         )
         timing = report["time_alignment"]
+        if pairing["repeats"] and timing["status"] == "declined":
+            raise ValueError("Alignment check requires review. " + timing["reason"])
+        maps, repeat_affected = repeats.finish(timing, pairing, idx)
         report["issues"].extend(
             msg for c, msg in pairing["alerts"].items() if c != timing.get("camera")
         )
         with tempfile.TemporaryDirectory(dir=directory) as work:
             kwargs["alt_save_dir"] = work
             stage = Path(work)
-            if idx is not None:
-                camera = timing["camera"]
+            if idx is not None or pairing["repeats"]:
                 kwargs["kpoints_save_dir"] = _stage_pairing(
-                    source, kwargs["kpoints_save_dir"], stage, views, camera, idx
+                    source, kwargs["kpoints_save_dir"], stage, views, maps
                 )
-                fit_views[camera] = views[camera][:, cols]
+                fit_views = {c: v[:, cols] for c, v in views.items()}
             checked = None
             if path and len(views) == 3:
                 checked = _screen_supplied(
@@ -970,19 +1195,25 @@ def checked_registration(
                 ):
                     raise ValueError("Merged transforms differ from the supplied registration checked")
             LOG.info("Registration source: %s", report["transform_source"])
+            host_affected = _audit_host_clock(report, pairing, idx, good)
             if report["issues"]:
                 message = " ".join(report["issues"]) + f" See {directory / REPORT}"
-                if mode == "strict":
+                if mode == "strict" or (frame_id_qc == "relaxed" and pairing["unreliable_ids"]):
                     raise ValueError("Alignment check requires review. " + message)
                 warnings.warn(message, UserWarning, stacklevel=2)
             rows = _write_triggers(
-                stage / (MERGED + ".h5"), meta["cameras"], timing, pairing["frame_ids"], idx
+                stage / (MERGED + ".h5"), meta["cameras"], timing, pairing["frame_ids"], maps,
+                host_affected, frame_id_qc, repeat_affected,
             )
             if conservative_cable:
                 report["conservative_cable"] = cable.add_trajectory(
                     register, config_path, source, stage, kwargs, views, order,
-                    meta, t, pairing["frame_ids"], rows
+                    meta, t, pairing["frame_ids"], rows,
+                    valid_intervals=good if frame_id_qc == "relaxed" and pairing["unreliable_ids"] else None,
                 )
+            if pairing["repeats"]:
+                with h5py.File(stage / (MERGED + ".h5"), "r+") as h:
+                    repeats.mask_empty(h, rows)
             _record_alignment(stage / (MERGED + ".toml"), meta, report)
             _publish_pair(stage, directory)
         report.update(status="review" if report["issues"] else "pass", published=True)

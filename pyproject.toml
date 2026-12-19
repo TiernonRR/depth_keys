@@ -11,6 +11,8 @@ requires-python = ">=3.12,<3.14"
 # The Core Dependencies
 dependencies = [
     "av>=15",
+    # Markovids uses list offsets for missing 3D points. Matplotlib 3.11 expects arrays.
+    "matplotlib<3.11",
     "numpy",
     "opencv-python-headless",
     "h5py",

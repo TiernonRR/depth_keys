@@ -24,14 +24,14 @@ LOG = logging.getLogger(__name__)
 OUTPUT = "merged_keypoints_conservative"
 
 
-def validate(config, order, cameras, t, ids):
+def validate(config, order, cameras, t, ids, *, relaxed=False):
     """Require the rig, nodes and acquisition evidence used in the validation."""
     if len(t) < 5 or not 0.009 < np.median(np.diff(t)) < 0.011:
         raise ValueError("Conservative cable processing requires 100 Hz Helios data")
     ref = config["reference_camera"]
-    if set(cameras) != set(ids) or any(
+    if not relaxed and (set(cameras) != set(ids) or any(
         not np.array_equal(np.diff(ids[c]), np.diff(ids[ref])) for c in cameras
-    ):
+    )):
         raise ValueError("Need frame_id columns advancing together for every camera")
     if not set(CORE).issubset(order):
         raise ValueError("Missing torso or ear landmarks. Use the default_cable nodes.toml")
@@ -155,14 +155,18 @@ def _remerge(register, config_path, source, stage, options, views, order, meta, 
     return raw, smooth, confidence
 
 
-def add_trajectory(register, config_path, source, stage, options, views, order, meta, t, ids, rows):
+def add_trajectory(register, config_path, source, stage, options, views, order, meta, t, ids, rows,
+                   *, valid_intervals=None):
     """Attach a separate conservative result without changing the preset arrays."""
     cameras = meta["cameras"]
     cols = np.array([order.index(k) for k in CORE])
     dt = np.diff(t)
     good = (dt > 0.005) & (dt < 0.015)
-    for c in cameras:
-        good &= np.diff(ids[c]) == 1
+    if valid_intervals is None:
+        for c in cameras:
+            good &= np.diff(ids[c]) == 1
+    else:
+        good &= valid_intervals
     geometry = _geometry(source, cameras, meta, options)
     LOG.info("Recovering native depth around ten body and ear landmarks")
     heights, suspect = _measure(source, cameras, views, cols, rows, good, geometry)

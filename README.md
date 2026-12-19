@@ -158,7 +158,8 @@ with uncertain row order, regenerate in a working copy with `--force`.
   elapsed device-time drift, median signed system-time difference and the
   95th percentile of absolute differences. Camera device clocks can have
   different origins. A shared gap breaks the movement comparison. A
-  missing frame ID or system-time column requires review. A persistent
+  missing frame ID requires review under the default trigger policy.
+  A missing system-time column requires review under either policy. A persistent
   system discrepancy of at least five rows also triggers review even
   when the 95th percentile stays within tolerance.
 * **Motion.** Compare five-row XY displacements over offsets from −8 through
@@ -183,10 +184,10 @@ with uncertain row order, regenerate in a working copy with `--force`.
   suspect fit on held-out data or an independent target.
 * **Integrity.** Fresh conversion places SLEAP predictions at their recorded
   frame indices and leaves unlabelled clock rows missing. Duplicate or
-  out-of-range indices and short video reads fail conversion. In checked
-  merges, missing or incompatible inputs, reversed frame IDs, an invalid
+  out-of-range SLEAP indices and short video reads fail conversion. An invalid
   reference clock or an output timeline inconsistent with the inputs
-  prevent publication even in warn mode.
+  prevents publication even in warn mode. Reversed trigger labels fail
+  under the default frame ID policy.
 
 #### Optional timing correction for one camera
 
@@ -206,7 +207,7 @@ pairing unchanged and publishes a review warning.
 
 The adjustment requires a single non-reference camera with persistent
 system-time skew and at least one other view agreeing with the reference.
-The frame IDs must advance together. The median skew proposes a constant
+Under strict trigger QC the frame IDs must advance together. The median skew proposes a constant
 whole-row offset in either direction. There is no fixed duration limit.
 At least 90% of all rows and 98%
 of rows with uninterrupted support must match within the clock tolerance.
@@ -243,21 +244,40 @@ frame period. `median_skew_ms` and `median_skew_after_ms` are the camera
 minus the reference before and after pairing. `max_skew_ms` limits each
 retained pair's residual discrepancy. Unchanged views have zero applied
 offset and `time_alignment.reference_shift_ms` stays zero.
-For an overlay on the shifted camera's raw
-video, reconstruct the original zero-based source indices from the TOML.
+
+**Isolated host clock reversals.** With `--correct-camera-timing`, strict QC
+can publish a recording when a shifted camera's host clock briefly runs
+backwards. Both samples at the bad step and every pair crossing it must
+already be excluded. Valid pairs must bracket that window, with one skew
+outlier, continuous triggers, frame indices and device clocks, and passing
+motion and spatial checks. An unexplained repeated time, a reference reversal, clustered
+events or any unrelated QC failure still requires review. The merge never
+sorts or deletes reference rows.
+
+`[time_alignment.host_clock]` in the merged TOML and the same table in
+`alignment_qc.json` record the status, event count, affected row count and
+event list. Each event identifies the camera, zero-based second source row
+of the non-increasing step, signed step in milliseconds, and half-open output
+interval `[output_start, output_stop)`. When available, it includes the first
+and last affected reference triggers. In HDF5, `host_clock_affected` is a
+boolean mask aligned with `frame_id` for both trajectories. Its attributes
+include `status`, `event_count`, `affected_rows` and `reference_camera`.
+An `isolated_reversal` keeps the pass decision and flags only the affected
+rows. Ordinary missing samples and shifted edges are separate. A `review`
+indicates an unresolved event, and `unavailable` indicates incomplete host
+clock evidence. Older files without this table have unknown flags.
+
+For an overlay, read the zero-based source map from the merged HDF5.
+It includes boundary losses, verified repeats and any delayed exposures.
+Check for missing samples before indexing the raw video.
 
 ```python
-import tomllib
-import numpy as np
+import h5py
 
-with open("merged_keypoints.toml", "rb") as stream:
-    timing = tomllib.load(stream)["time_alignment"]
-if timing["applied"]:
-    camera = timing["camera"]
-    entry = timing["cameras"][camera]
-    source = np.arange(timing["rows"]) + entry["applied_offset_rows"]
-    for start, stop in entry["withheld_output_ranges"]:
-        source[start:stop] = -1  # missing, exclude before indexing
+with h5py.File("merged_keypoints.h5") as f:
+    rows = f["source_row"]
+    source = {camera: rows[i] for i, camera in enumerate(rows.attrs["cameras"])}
+    # source[camera][output_row] is -1 when the view is unavailable.
 ```
 
 #### Reusing a registration or refitting it
@@ -339,7 +359,9 @@ in the TOML. They identify the AVI row and trigger selected for each view.
 A withheld row is −1 in both. An unavailable trigger column also gives −1
 for that view's trigger. If the reference column is missing, warning mode
 omits `frame_id` and sets `time_alignment.frame_id_preserved = false`.
-Strict mode rejects incomplete trigger metadata.
+Use `--alignment-check strict --frame-id-qc strict` for external sync.
+This rejects incomplete trigger metadata. The default frame ID policy is
+`strict`. The default for the separate alignment policy remains `warn`.
 
 A timing correction may pair **different** trigger numbers. Inspect
 `time_alignment.cameras.<camera>.different_trigger_rows`. If all views
@@ -351,12 +373,75 @@ by recording and `frame_id`. Never apply the camera shift again. A
 non-reference observation at a different trigger may matter for sharp
 events. Check the per-view source IDs when that distinction matters.
 
+### Recordings without external trigger joins
+
+For behavior-only data with missing trigger columns, repeated labels,
+counter resets or disagreement between counters, add `--frame-id-qc relaxed`
+to `compute-keypoints` or `create-kpoint-batch`. For example, include these
+flags alongside the usual session, calibration and node options.
+
+```bash
+--compute-3d --alignment-check strict --correct-camera-timing --frame-id-qc relaxed
+```
+
+Relaxing trigger labels requires checked multiview processing. When labels
+are unreliable, each view must have source indices, device clocks and host
+timestamps. Timing, motion and spatial checks must pass. Missing trigger
+columns are allowed. Malformed or negative IDs, reversed source indices,
+an invalid reference clock and ambiguous repeats still block publication.
+
+The merge keeps every reference row, the original reference clock and
+any available integer labels, including duplicates. No ID is synthesized.
+Use the zero-based HDF5 `reference_row` within a recording. In the matching
+Segment export, join by `(session_uuid, reference_row)`. Check
+`time_alignment.frame_id_qc` in the TOML or QC report for `mode`, `status`
+(`clean`, `unreliable` or `missing`), the affected count and half-open output
+ranges. The HDF5 mask `frame_id_affected` includes the suspect source row
+and any output using that source row. Missing columns flag every row.
+The per-camera `frame_id_issue_source_ranges` use original AVI rows. These
+flags are independent of `host_clock_affected`. Keep the entire recording
+out of trigger-based joins if its frame ID status is unreliable or missing.
+
+#### Verified repeated camera frames
+
+With `--frame-id-qc relaxed`, a physical copy can be excluded before timing,
+registration, merging and cable processing. The source index, device time,
+host time and decoded pixels must exactly match the previous AVI row, as
+must the trigger if present. The common row clock must continue to advance.
+An isolated duplicate label with fresh measurements does not remove an image.
+Strict trigger QC still rejects either kind of duplicate.
+
+When the next fresh image is on time, the remaining cameras support the
+affected row. If the device stays one slot behind, `--correct-camera-timing`
+is required. Fresh observations can then move to their measured clock slots
+once, in order. This requires continuous source and device timing and an
+independent, on-time view agreeing within `max_skew_ms`. A missing slot
+remains at catch-up or at the end. The reference image can change or be
+absent while its output row, trigger label and clock stay fixed. Motion
+checks use all shared pairs in these recordings, with the usual thresholds.
+
+* The merged TOML and QC report record `time_alignment.repeated_frames`.
+  Each event gives the camera, repeated AVI row, previous row, missing
+  clock slot and affected half-open output range after any nominal offset.
+* HDF5 `source_frame_repeated` indexes cameras and original AVI rows.
+  `repeated_frame_affected` flags both the original row and the affected
+  output interval. Follow `source_row` and `source_frame_id` to see what
+  was actually used. Overlays omit unavailable reference images.
+* `aligned_camera_count` counts available images before visibility and
+  confidence checks for individual landmarks. If zero, the row remains
+  and all XYZ are missing, including both smoothed fits.
+* In Segment, inspect `repeated_frame_detected`, `repeated_frame_cameras`,
+  `repeated_frame_affected`, `excluded_cameras`, `reassigned_cameras`,
+  `aligned_camera_count`, `no_aligned_views` and the nullable
+  `reference_source_row` and `reference_source_frame_id`. Use the
+  unaffected row key when comparing trajectories.
+
 ### Opt-in conservative cable trajectory
 
 This option is for the three-camera, 100 Hz, 640 × 480 Helios v1 cable
 configuration. It needs undistorted, background-subtracted gray FFV1 video
-in millimeters, the quarter-mm backgrounds, timestamps including trigger
-numbers and the corresponding 13-node cable predictions. The standard install
+in millimeters, the quarter-mm backgrounds, timestamps, trigger numbers
+(unless relaxed above) and the corresponding 13-node cable predictions. The standard install
 includes PyAV and SciPy. If you installed an earlier version, run
 `python -m pip install -e .` once after updating. Only `--conservative-cable`
 enables the additional trajectory.

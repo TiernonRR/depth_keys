@@ -134,7 +134,7 @@ class Trial:
 
     def compute_3d_keypoints(
         self, registration_config_path, force=False, *, alignment_check="warn",
-        correct_camera_timing=False, conservative_cable=False,
+        correct_camera_timing=False, conservative_cable=False, frame_id_qc="strict",
     ):
         """Convert 2D predictions to depth keypoints and register camera views.
 
@@ -149,6 +149,7 @@ class Trial:
             force: Whether to regenerate cached 2D arrays and per-camera 3D files.
             alignment_check: Multiview quality policy. Use "warn" to report issues,
                 "strict" to withhold suspect merges, or "off" for the legacy path.
+            frame_id_qc: Trigger policy for the checked multiview merge.
             correct_camera_timing: Pair one camera's observations to the original
                 reference rows for the merge only, when clock and motion agree.
             conservative_cable: Compute the additional guard_tapered trajectory.
@@ -195,6 +196,7 @@ class Trial:
             self.video_paths,
             alignment_check,
             correct_camera_timing=correct_camera_timing,
+            frame_id_qc=frame_id_qc,
             conservative_cable=conservative_cable,
             kpoints_save_dir=os.path.basename(self.keypoints3d_output_path),
             intrinsics_matrix=intrinsics_matrix,
@@ -271,13 +273,13 @@ class Trial:
                 )
             merged_keys = f["merged_keypoints_smooth"][()]
             if conservative_cable:
-                if "merged_keypoints_conservative" not in f or "frame_id" not in f:
+                if "merged_keypoints_conservative" not in f:
                     raise ValueError(
                         "Missing conservative trajectory or triggers. Run "
                         "compute-keypoints --compute-3d --conservative-cable first."
                     )
                 conservative = f["merged_keypoints_conservative"][:]
-                trigger = f["frame_id"][:]
+                trigger = utils.reference_labels(f)
                 if conservative.shape != merged_keys.shape or trigger.shape != (len(merged_keys),):
                     raise ValueError("The original and conservative timelines differ")
 

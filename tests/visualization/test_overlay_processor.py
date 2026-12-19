@@ -516,3 +516,30 @@ def test_process_closes_reader_when_create_fails(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         processor.process()
     assert reader.closed
+
+
+def test_overlay_excludes_the_repeated_image_and_uses_fresh_reference_rows(tmp_path):
+    processor = make_processor(tmp_path)
+    _, _, target = make_processor_files(tmp_path)
+    path = target / "merged_keypoints.h5"
+    with h5py.File(path, "w") as f:
+        f["merged_keypoints_smooth"] = np.ones((5, 2, 3))
+        f["source_row"] = [[0, 2, 3, -1, 4], [0, 1, 2, 3, 4]]
+        f["source_frame_repeated"] = np.zeros((2, 5), bool)
+        f["source_frame_repeated"][0, 1] = True
+        f["aligned_camera_count"] = [2, 2, 2, 1, 2]
+        for field in ("source_row", "source_frame_repeated"):
+            f[field].attrs["cameras"] = ["cam0", "cam1"]
+    processor.load_keypoints()
+    video = np.broadcast_to(np.arange(10, 15, dtype="u1")[:, None, None], (5, 3, 4))
+    reader = FakeReader(frames=video)
+    for a, b, expected in [(0, 2, [10, 12]), (2, 5, [13, 0, 14]), (3, 4, [0]), (2, 3, [13])]:
+        frames, size = processor.load_video_batch(reader, a, b)
+        assert size == (3, 4) and frames[:, 0, 0].tolist() == expected
+    reader.get_frames = lambda indices: video[indices[:-1]]  # Simulate a short decode.
+    with pytest.raises(ValueError, match="Incomplete reference images"):
+        processor.load_video_batch(reader, 2, 5)
+    with h5py.File(path, "r+") as f:
+        f["source_row"][0, 1] = 1
+    with pytest.raises(ValueError, match="Invalid reference image"):
+        processor.load_keypoints()

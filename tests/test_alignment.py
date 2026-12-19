@@ -925,6 +925,210 @@ def test_an_isolated_bad_timestamp_is_withheld_and_not_a_new_offset(tmp_path):
     assert log["withheld_output_ranges"] == [[110, 111], [356, 360]]
     assert report["fit_support"]["rows"] == 355
     assert log["applied_offset_rows"] == 4
+    assert report["time_alignment"]["host_clock"]["affected_rows"] == 0
+
+
+@pytest.mark.parametrize("shift", [4, -4])
+def test_isolated_host_reversals_are_visible_and_do_not_drop_reference_rows(tmp_path, shift):
+    f = fixture(tmp_path, n=400, offset=-shift / 100, delay=shift)
+    f.options["correct_camera_timing"] = True
+    clock = tmp_path / "_proc/timestamps.txt"
+    # An unusually late observation followed by recovery, or its reverse for a lead.
+    for row in (114, 251):
+        index = row - 1 if shift > 0 else row
+        change_column(clock, CAMS[0], "system_timestamp",
+                      lambda a: a.__setitem__(index, a[index] + np.sign(shift) * 0.031))
+    expected = np.zeros(len(f.t), bool)
+    for row in (114, 251):
+        expected[row-5:row] = shift > 0
+        expected[row:row+5] = shift < 0
+    data = clock.read_bytes()
+    r = call(f, "strict")
+    assert r["published"] and r["status"] == "pass" and not r["issues"]
+    assert r["timing"][CAMS[0]]["nonincreasing_system_steps"] == 2
+    assert merge_metadata(f)["time_alignment"] == r["time_alignment"]
+    host = r["time_alignment"]["host_clock"]
+    assert host["status"] == "isolated_reversal"
+    assert host["event_count"] == 2 and host["affected_rows"] == 10
+    for event, row in zip(host["events"], (114, 251), strict=True):
+        assert event["camera"] == CAMS[0] and event["source_row"] == row
+        assert event["outlier_source_row"] == (row - 1 if shift > 0 else row)
+        assert event["step_ms"] == pytest.approx(-21)
+        assert event["device_step_ms"] == pytest.approx(10)
+        assert event["first_frame_id"] == event["output_start"] + 90
+        assert event["last_frame_id"] == event["output_stop"] + 89
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        flags = h[host["flag_dataset"]]
+        assert flags.attrs["status"] == host["status"] and flags.attrs["event_count"] == 2
+        np.testing.assert_array_equal(flags[:], expected)
+        np.testing.assert_array_equal(h["frame_id"][:], np.arange(len(f.t)) + 90)
+        np.testing.assert_array_equal(h["device_timestamp_ref"][:], f.t)
+        for cam, source in zip(h["source_row"].attrs["cameras"], h["source_row"][:], strict=True):
+            if cam == CAMS[0]:
+                assert (source[expected] == -1).all()
+                assert (source < 0).sum() == expected.sum() + abs(shift)
+            else:
+                np.testing.assert_array_equal(source, np.arange(len(f.t)))
+    assert clock.read_bytes() == data
+
+
+@pytest.mark.parametrize("problem", [
+    "unrequested", "unshifted", "reference", "equal", "device", "cluster",
+    "ambiguous", "missing_index", "edge", "bad_registration",
+])
+def test_clock_exception_cannot_override_other_failures(tmp_path, problem):
+    f = fixture(tmp_path, n=400, offset=-0.04, delay=4)
+    f.options["correct_camera_timing"] = problem != "unrequested"
+    path = tmp_path / "_proc/timestamps.txt"
+    cam = {"unshifted": CAMS[2], "reference": REF}.get(problem, CAMS[0])
+    if problem == "missing_index":
+        write_clock(path, f.t, offset=-0.04, drop="frame_index")
+    if problem == "equal":
+        change_column(path, cam, "system_timestamp", lambda a: a.__setitem__(113, a[114]))
+    else:
+        i = 3 if problem == "edge" else 113
+        change_column(path, cam, "system_timestamp", lambda a: a.__setitem__(i, a[i] + 0.031))
+    if problem == "device":
+        change_column(path, cam, "device_timestamp", lambda a: a.__setitem__(113, a[114]))
+    if problem == "cluster":
+        change_column(path, cam, "system_timestamp", lambda a: a.__setitem__(116, a[116] + 0.02))
+    if problem == "ambiguous":
+        change_column(path, cam, "system_timestamp", lambda a: a.__setitem__(114, a[114] + 0.008))
+    if problem == "bad_registration":
+        f.meta["transforms"][str((CAMS[0], REF))][1][0] = 15.0
+    old = f.folder / "merged_keypoints.h5"
+    old.write_bytes(b"previous")
+    with pytest.raises(ValueError, match="system timestamps do not advance"):
+        call(f, "strict")
+    assert old.read_bytes() == b"previous"
+    r = json.loads((f.folder / qc.REPORT).read_text())
+    assert not r["published"] and r["time_alignment"]["host_clock"]["status"] == "review"
+
+
+def test_clean_clock_marks_no_rows_even_at_shifted_edges(tmp_path):
+    f = fixture(tmp_path, n=400, offset=-0.04, delay=4)
+    f.options["correct_camera_timing"] = True
+    r = call(f, "strict")
+    assert r["time_alignment"]["host_clock"]["status"] == "clean"
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        assert not h["host_clock_affected"][:].any()
+        assert (h["source_row"][:] < 0).sum() == 4
+
+
+@pytest.mark.parametrize("camera", CAMS)
+def test_trigger_only_glitch_keeps_real_trigger_and_unchanged_reference_rows(tmp_path, camera):
+    from depth_keys.visualization.utils import reference_labels
+
+    f = fixture(tmp_path, offset=-0.04, delay=4, n=360)
+    path = tmp_path / "_proc/timestamps.txt"
+    change_column(path, camera, "frame_id", lambda a: a.__setitem__(110, a[109]))
+    original = path.read_bytes()
+    f.options["correct_camera_timing"] = True
+    with pytest.raises(ValueError, match="repeated or reversed frame IDs"):
+        call(f, "strict")
+    f.options["frame_id_qc"] = "relaxed"
+    result = call(f, "strict")
+    alignment = result["time_alignment"]
+    assert result["published"] and result["status"] == "pass" and not result["issues"]
+    assert alignment["host_clock"]["status"] == "clean"
+    assert alignment["frame_id_qc"]["mode"] == "relaxed"
+    assert alignment["frame_id_qc"]["status"] == "unreliable"
+    assert alignment["cameras"][camera]["frame_id_issue_source_ranges"] == [[110, 111]]
+    assert merge_metadata(f)["time_alignment"] == alignment
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        expected = np.arange(360) + 90
+        if camera == REF:
+            expected[110] = expected[109]
+        np.testing.assert_array_equal(h["frame_id"][:], expected)
+        np.testing.assert_array_equal(h["reference_row"][:], np.arange(360))
+        np.testing.assert_array_equal(h["device_timestamp_ref"][:], f.t)
+        flag = h["frame_id_affected"]
+        assert flag.attrs["mode"] == "relaxed" and flag.attrs["status"] == "unreliable"
+        rows = [106, 110] if camera == CAMS[0] else [110]
+        assert np.flatnonzero(flag[:]).tolist() == rows
+        assert reference_labels(h)[110].endswith("row 110")
+        assert not h["host_clock_affected"][:].any()
+        assert alignment["cameras"][CAMS[0]]["withheld_rows"] == 4
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("include_repeat", [False, True])
+def test_relaxed_missing_trigger_columns_do_not_invent_ids(tmp_path, include_repeat):
+    from depth_keys.visualization.utils import reference_labels
+
+    f = fixture(tmp_path, offset=-0.04, delay=4, n=360)
+    if include_repeat:
+        _repeat(f, REF, 70, 73)
+    path = tmp_path / "_proc/timestamps.txt"
+    with path.open() as src:
+        records = list(csv.reader(src))
+    keep = [j for j, key in enumerate(records[0]) if "frame_id" not in key]
+    with path.open("w", newline="") as dst:
+        csv.writer(dst).writerows([[row[j] for j in keep] for row in records])
+    f.options.update(correct_camera_timing=True, frame_id_qc="relaxed")
+    timing = call(f, "strict")["time_alignment"]
+    assert not timing["frame_id_preserved"] and timing["frame_id_qc"]["status"] == "missing"
+    assert timing["cameras"][CAMS[0]]["applied_offset_rows"] == 4
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        assert "frame_id" not in h and h["frame_id_affected"][:].all()
+        assert (h["source_frame_id"][:] == -1).all()
+        assert reference_labels(h)[0] == "unavailable | row 0"
+        if include_repeat:
+            assert timing["repeated_frames"]["reassigned_observations"] == 3
+            assert "frame_id" not in timing["repeated_frames"]["events"][0]
+            i = list(h["source_row"].attrs["cameras"]).index(REF)
+            np.testing.assert_array_equal(h["source_row"][i, 70:74], [71, 72, 73, -1])
+
+
+@pytest.mark.parametrize("problem", ["index", "clock", "device", "evidence", "spatial", "motion"])
+def test_relaxed_trigger_qc_cannot_hide_alignment_failures(tmp_path, problem):
+    f = fixture(tmp_path, offset=-0.04, delay=0 if problem == "motion" else 4, n=360)
+    path = tmp_path / "_proc/timestamps.txt"
+    if problem == "evidence":
+        write_clock(path, f.t, offset=-0.04, drop="frame_index")
+    change_column(path, REF, "frame_id", lambda a: a.__setitem__(110, a[109]))
+    if problem in ("index", "device", "clock"):
+        field = dict(index="frame_index", device="device_timestamp", clock="system_timestamp")[problem]
+        change_column(path, REF, field, lambda a: a.__setitem__(110, a[109]))
+    if problem == "spatial":
+        f.meta["transforms"][str((CAMS[0], REF))][1][0] = 15.0
+    f.options.update(correct_camera_timing=True, frame_id_qc="relaxed")
+    previous = f.folder / "merged_keypoints.h5"
+    previous.write_bytes(b"previous")
+    with pytest.raises(ValueError, match="frame indices|requires review"):
+        call(f, "strict")
+    assert previous.read_bytes() == b"previous"
+    assert not json.loads((f.folder / qc.REPORT).read_text())["published"]
+
+
+def test_frame_id_choice_reaches_cli_and_batch(tmp_path, monkeypatch):
+    nodes = tmp_path / "nodes.toml"
+    nodes.write_text('nodes=["hip"]\n')
+    calls = []
+    monkeypatch.setattr("depth_keys.proc.process_directory", lambda **kw: calls.append(kw))
+    runner = CliRunner()
+    option = ["--frame-id-qc", "relaxed"]
+    base = ["compute-keypoints", str(tmp_path), "--node-path", str(nodes)]
+    assert runner.invoke(cli, [*base, *option]).exit_code == 2
+    assert runner.invoke(cli, [*base, *option, "--compute-3d", "--alignment-check", "off"]).exit_code == 2
+    monkeypatch.setenv("DEPTHKEYS_FRAME_ID_QC", "relaxed")
+    assert runner.invoke(cli, [*base, "--compute-3d"]).exit_code == 0
+    assert calls.pop()["frame_id_qc"] == "strict"
+    assert runner.invoke(cli, [*base, *option, "--compute-3d"]).exit_code == 0
+    assert calls.pop()["frame_id_qc"] == "relaxed"
+    proc = tmp_path / "sample/_proc"
+    proc.mkdir(parents=True)
+    (proc / "cam.avi").touch()
+    monkeypatch.setattr(
+        "depth_keys.proc.check_directory", lambda *a, **kw: {"2d": True, "3d": True, "render": True}
+    )
+    batch = runner.invoke(cli, ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d", *option])
+    assert batch.exit_code == 0 and "--frame-id-qc relaxed" in batch.output
+    assert "--compute-2d" not in batch.output and "--force" not in batch.output
+    f = fixture(tmp_path)
+    f.options["frame_id_qc"] = "relaxed"
+    with pytest.raises(ValueError, match="frame_id_qc"):
+        call(f, "off")
 
 
 def test_timing_request_is_forwarded_even_for_existing_merge(tmp_path, monkeypatch):
@@ -1031,3 +1235,178 @@ def test_missing_trigger_is_never_synthesized(tmp_path, missing):
         assert (h["source_frame_id"][f.meta["cameras"].index(missing)] == -1).all()
     with pytest.raises(ValueError, match="requires review"):
         call(f, "strict")
+
+
+def _repeat(f, camera, start, last=None, *, bad_pixels=False):
+    """Construct an actual lossless repeated frame and a delayed sequence, if requested."""
+    import av
+
+    last = start if last is None else last
+    proc = f.root / "_proc"
+    idx = np.arange(len(f.t))
+    idx[start:last + 1] -= 1
+    for field in ("frame_id", "frame_index", "device_timestamp", "system_timestamp"):
+        change_column(proc / "timestamps.txt", camera, field, lambda a: a.__setitem__(slice(None), a[idx]))
+    path = f.folder / (camera + ".pkl.gz")
+    points = joblib.load(path)
+    joblib.dump(points[idx], path)
+    with av.open(str(proc / f"{camera}.avi"), "w", format="avi") as out:
+        codec = out.add_stream("ffv1", rate=100)
+        codec.width = codec.height = 32
+        codec.pix_fmt = "gray"
+        for j, src in enumerate(idx):
+            value = j if bad_pixels else src
+            frame = av.VideoFrame.from_ndarray(np.full((32, 32), value % 255, "u1"), format="gray")
+            for packet in codec.encode(frame):
+                out.mux(packet)
+        for packet in codec.encode():
+            out.mux(packet)
+    return points
+
+
+@pytest.mark.parametrize("camera", CAMS)
+@pytest.mark.parametrize("delay", [0, 5, 249])
+def test_verified_repeats_remove_only_the_duplicate_and_keep_timeline(tmp_path, camera, delay):
+    f = fixture(tmp_path, offset=-0.04, delay=4, n=360)
+    start, last = 110, 110 + delay
+    clean = _repeat(f, camera, start, last)
+    paths = [tmp_path / "_proc" / (camera + ".avi"), tmp_path / "_proc/timestamps.txt",
+             f.folder / (camera + ".pkl.gz")]
+    before = [p.read_bytes() for p in paths]
+    f.options.update(correct_camera_timing=True)
+    with pytest.raises(ValueError, match="repeated or reversed"):
+        call(f, "strict")
+    f.options["frame_id_qc"] = "relaxed"
+    ref_ids = np.arange(360) + 90
+    if camera == REF:
+        ref_ids[start:last + 1] -= 1
+    offset = 4 if camera == CAMS[0] else 0
+    missing = last - offset
+    moved = np.arange(start - offset, missing)
+    rows = np.arange(360) + offset
+    rows[rows >= 360] = -1
+    rows[moved] += 1
+    rows[missing] = -1
+
+    def capture(config, session, **options):
+        actual = joblib.load(Path(options["kpoints_save_dir"]) / (camera + ".pkl.gz"))
+        expected = np.full_like(clean, np.nan)
+        ok = rows >= 0
+        expected[ok] = clean[np.arange(360)[ok] + offset]
+        np.testing.assert_array_equal(actual, expected)
+        f.run(config, session, **options)
+
+    out = call(f, "strict", capture)
+    timing = out["time_alignment"]
+    assert timing == merge_metadata(f)["time_alignment"]
+    assert timing["host_clock"]["status"] == "clean" and out["status"] == "pass"
+    qc_log = timing["repeated_frames"]
+    event, = qc_log["events"]
+    assert event["camera"] == camera and event["source_row"] == start
+    assert event["missing_slot"] == last and event["duplicate_of"] == start - 1
+    assert event["pixels_verified"] and qc_log["reassigned_observations"] == delay
+    assert qc_log["event_count"] == 1 and qc_log["no_aligned_view_rows"] == 0
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        np.testing.assert_array_equal(h["frame_id"][:], ref_ids)
+        np.testing.assert_array_equal(h["device_timestamp_ref"][:], f.t)
+        i = list(h["source_row"].attrs["cameras"]).index(camera)
+        np.testing.assert_array_equal(h["source_row"][i], rows)
+        assert h["source_frame_id"][i, missing] == -1 and start not in h["source_row"][i]
+        assert np.flatnonzero(h["source_frame_repeated"][i]).tolist() == [start]
+        expected = np.zeros(360, bool)
+        expected[start] = expected[missing] = expected[moved] = True
+        np.testing.assert_array_equal(h["repeated_frame_affected"][:], expected)
+        np.testing.assert_array_equal(h["aligned_camera_count"][:], (h["source_row"][:] >= 0).sum(0))
+    assert [p.read_bytes() for p in paths] == before
+
+
+def test_repeats_do_not_require_retiming_to_mask_a_single_copy(tmp_path):
+    f = fixture(tmp_path)
+    _repeat(f, REF, 72)
+    f.options["frame_id_qc"] = "relaxed"
+    r = call(f, "strict")
+    assert r["time_alignment"]["status"] == "not_requested"
+    assert r["time_alignment"]["repeated_frames"]["affected_rows"] == 1
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_host_exception_and_repeated_frame_have_independent_evidence(tmp_path, overlap):
+    f = fixture(tmp_path, n=400, offset=-0.04, delay=4)
+    f.options.update(correct_camera_timing=True, frame_id_qc="relaxed")
+    _repeat(f, REF, 90, 140 if overlap else 95)
+    change_column(tmp_path / "_proc/timestamps.txt", CAMS[0], "system_timestamp",
+                  lambda a: a.__setitem__(113, a[113] + .031))
+    if overlap:
+        with pytest.raises(ValueError, match="system timestamps do not advance"):
+            call(f, "strict")
+        return
+    timing = call(f, "strict")["time_alignment"]
+    assert timing["host_clock"]["status"] == "isolated_reversal"
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        np.testing.assert_array_equal(np.flatnonzero(h["host_clock_affected"][:]), np.arange(109, 114))
+        np.testing.assert_array_equal(np.flatnonzero(h["repeated_frame_affected"][:]), np.arange(90, 96))
+
+
+def test_partial_camera_copy_alone_does_not_mask_fresh_images(tmp_path):
+    f = fixture(tmp_path)
+    f.options["frame_id_qc"] = "relaxed"
+    change_column(tmp_path / "_proc/timestamps.txt", REF, "frame_id",
+                  lambda a: a.__setitem__(72, a[71]))
+    timing = call(f, "strict")["time_alignment"]
+    assert timing["repeated_frames"]["status"] == "clean"
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        assert h["frame_id_affected"][72] and not h["repeated_frame_affected"][72]
+        assert h["aligned_camera_count"][72] == 3
+        np.testing.assert_array_equal(h["source_row"][:, 72], [72] * 3)
+
+
+@pytest.mark.parametrize("fault", [
+    "wrong_pixels", "unrequested_move", "index_reversal", "device", "skew",
+    "no_peer", "registration", "motion", "drift", "break", "double", "trigger", "gap",
+])
+def test_repeat_proof_cannot_bypass_other_qc(tmp_path, fault):
+    f = fixture(tmp_path, offset=-0.04, delay=0 if fault == "motion" else 4, n=360)
+    clock = tmp_path / "_proc/timestamps.txt"
+    _repeat(f, REF, 100, 104, bad_pixels=fault == "wrong_pixels")
+    f.options.update(correct_camera_timing=fault != "unrequested_move", frame_id_qc="relaxed")
+    if fault == "index_reversal":
+        change_column(clock, REF, "frame_index", lambda a: a.__setitem__(190, a[189] - 1))
+    if fault == "device":
+        change_column(clock, REF, "device_timestamp", lambda a: a.__setitem__(100, a[99] + .001))
+    if fault == "trigger":
+        change_column(clock, REF, "frame_id", lambda a: a.__setitem__(101, a[100] + 2))
+    if fault == "gap":
+        change_column(clock, REF, "frame_index", lambda a: a.__setitem__(slice(102, None), a[102:] + 1))
+    if fault == "skew":
+        change_column(clock, REF, "system_timestamp", lambda a: a.__setitem__(102, a[102] + .008))
+    if fault == "double":
+        for k in ("frame_id", "frame_index", "device_timestamp", "system_timestamp"):
+            change_column(clock, REF, k, lambda a: a.__setitem__(101, a[100]))
+    if fault == "no_peer":
+        _repeat(f, CAMS[2], 100, 104)
+        _repeat(f, CAMS[0], 104, 108)
+    if fault == "drift":
+        change_column(clock, REF, "device_timestamp", lambda a: a.__iadd__(np.arange(len(a)) * .00004))
+    if fault == "break":
+        change_column(clock, REF, "device_timestamp", lambda a: a.__setitem__(200, a[200] + .008))
+    if fault == "registration":
+        f.meta["transforms"][str((CAMS[2], REF))][1][0] = 30.0
+    old = f.folder / "merged_keypoints.h5"
+    old.write_bytes(b"prior")
+    with pytest.raises(ValueError):
+        call(f, "warn")
+    assert old.read_bytes() == b"prior"
+    assert not json.loads((f.folder / qc.REPORT).read_text())["published"]
+
+
+def test_repeated_tail_has_no_pose_when_all_cameras_unavailable(tmp_path):
+    f = fixture(tmp_path, offset=-.04, delay=4, n=360)
+    f.options.update(correct_camera_timing=True, frame_id_qc="relaxed")
+    _repeat(f, REF, 359)
+    _repeat(f, CAMS[2], 359)
+    r = call(f, "strict")
+    assert r["time_alignment"]["repeated_frames"]["no_aligned_view_rows"] == 1
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        assert h["aligned_camera_count"][-1] == 0 and (h["source_row"][:, -1] == -1).all()
+        for k in ("merged_keypoints_raw", "merged_keypoints_smooth"):
+            assert np.isnan(h[k][-1]).all() and np.isfinite(h[k][-2]).all()

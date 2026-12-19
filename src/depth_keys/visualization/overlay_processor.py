@@ -17,6 +17,7 @@ import tifffile
 
 from markovids import depth
 from markovids.vid.io import AviReader, format_intrinsics
+from depth_keys.visualization.utils import reference_labels
 
 def inverse_project_world_coordinates(
     xyz, z_scale=1.0, floor_distance=None, cx=319.0, cy=231.0, fx=525.0, fy=525.0
@@ -249,6 +250,8 @@ class KeypointVideoProcessor:
         self.title = title
         self.shared_z_range = shared_z_range
         self.triggers = None
+        self.reference_sources = None
+        self.aligned_counts = None
         self._panel = None
         self.save_name = render_save_name
         self.frame_start = frame_start
@@ -322,8 +325,21 @@ class KeypointVideoProcessor:
         default = "merged_keypoints_raw" if self.raw else "merged_keypoints_smooth"
         with h5py.File(keypoint_file, "r") as f:
             _arr = f[self.trajectory_key or default][()]
+            if "source_frame_repeated" in f and f["source_frame_repeated"][:].any():
+                source = f["source_row"]
+                names = list(source.attrs["cameras"])
+                index = names.index(self.reference_camera)
+                mapping = source[index]
+                valid = mapping[mapping >= 0]
+                if (mapping.shape != (len(_arr),) or (mapping < -1).any()
+                        or (valid >= len(_arr)).any() or (np.diff(valid) <= 0).any()
+                        or list(f["source_frame_repeated"].attrs["cameras"]) != names
+                        or f["source_frame_repeated"][index][valid].any()):
+                    raise ValueError("Invalid reference image mapping after repeated frames")
+                self.reference_sources = mapping
+                self.aligned_counts = f["aligned_camera_count"][:]
             if self.trajectory_key is not None:
-                self.triggers = f["frame_id"][:]
+                self.triggers = reference_labels(f)
                 if self.triggers.shape != (len(_arr),):
                     raise ValueError("One frame_id is required for each overlay pose")
             if self.cam_by_conf:
@@ -417,6 +433,23 @@ class KeypointVideoProcessor:
             ``(None, None)``.
         """
         print(f"Loading frames {start_frame} to {end_frame}...")
+
+        if self.reference_sources is not None:
+            # The reader accepts contiguous ranges. Gather the requested
+            # fresh images from one such range, even across a batch boundary.
+            rows = self.reference_sources[start_frame:end_frame]
+            use = rows >= 0
+            size = tuple(reversed(video_reader.frame_size))
+            result = np.zeros((len(rows), *size), dtype=np.uint8)
+            if use.any():
+                lo, hi = int(rows[use][0]), int(rows[use][-1]) + 1
+                frames = video_reader.get_frames(list(range(lo, hi)))
+                if frames is not None and hi == lo + 1 and frames.shape == size:
+                    frames = frames[None]
+                if frames is None or frames.shape != (hi - lo, *size):
+                    raise ValueError("Incomplete reference images after repeated frames")
+                result[use] = frames[rows[use] - lo]
+            return result, size
 
         frames = video_reader.get_frames(
             list(range(start_frame, min(end_frame, video_reader.nframes)))
@@ -670,6 +703,16 @@ class KeypointVideoProcessor:
                 frame, frame_keypoints, normalizer, _conf
             )
 
+            if self.reference_sources is not None:
+                source = self.reference_sources[frame_idx]
+                count = self.aligned_counts[frame_idx]
+                if source != frame_idx or count < len(self.cameras):
+                    label = "Reference image unavailable" if source < 0 else f"Reference image row {source}"
+                    label = f"{label}  |  {count} aligned views" if count else "No aligned views  |  No pose"
+                    y = 26 if self.triggers is not None else 58
+                    cv2.putText(frame_with_keypoints, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.55, (110, 218, 255), 1, cv2.LINE_AA)
+
             if self.triggers is not None:
                 batch_frames.append(self._paired_panel(frame_with_keypoints, frame_idx, min_z, max_z))
                 continue
@@ -783,6 +826,8 @@ class KeypointVideoProcessor:
         video_reader.get_file_info()
 
         try:
+            if self.reference_sources is not None and video_reader.nframes != len(self.reference_sources):
+                raise ValueError("Reference movie does not match the camera mapping")
             if self.triggers is not None and (
                 video_reader.nframes != len(self.triggers) or not np.isclose(video_reader.fps, 100)
             ):
