@@ -8,6 +8,7 @@ Registration is measured before the merge's per-frame bias correction.
 import ast
 import csv
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -28,6 +29,7 @@ DEFAULTS = {
 }
 REPORT = "alignment_qc.json"
 MERGED = "merged_keypoints"
+LOG = logging.getLogger(__name__)
 
 
 def _limits(config):
@@ -428,10 +430,19 @@ def _transforms(metadata, cameras, reference, issues):
         raise ValueError("Merged camera set or reference differs from the requested inputs")
     result = {}
     for key, pair in metadata["transforms"].items():
-        source, target = ast.literal_eval(key)
+        names = ast.literal_eval(key)
+        if not isinstance(names, tuple) or len(names) != 2:
+            raise ValueError(f"Expected a (camera, reference) tuple for {key}")
+        source, target = names
         if target != reference or source not in cameras or source in result:
             raise ValueError(f"Unexpected or duplicate transform {key}")
-        rotation, shift = (np.asarray(x, dtype=float) for x in pair)
+        # Markovids reads numeric arrays directly. A numeric-looking string
+        # must not pass this check and then fail inside matrix multiplication.
+        rotation, shift = map(np.asarray, pair)
+        if rotation.dtype.kind not in "iuf" or shift.dtype.kind not in "iuf":
+            raise ValueError(f"Expected numeric rotation and translation for {source}")
+        rotation = rotation.astype(float, copy=False)
+        shift = shift.astype(float, copy=False)
         if (
             rotation.shape != (3, 3)
             or shift.shape != (3,)
@@ -521,7 +532,8 @@ def _project(view, path, intrinsic, distortion, transform):
     observations = (rays * z[:, None]) @ r.T + t
     observations[z <= 0] = np.nan
     xyz[keep] = observations
-    xyz[xyz[..., 2] <= 0] = np.nan
+    # Keep the sign of transformed depth so QC can distinguish a bad
+    # camera pose from missing measurements in the native view.
     return xyz
 
 
@@ -548,8 +560,10 @@ def _fit_support(views, source, intrinsics, distortion, report):
         raise ValueError(f"Only {n} common high-confidence points. Cannot estimate a rigid fit.")
     for name, p in points.items():
         cloud = p[common]
-        cloud -= cloud.mean(axis=0)
-        if np.linalg.matrix_rank(cloud.T @ cloud, hermitian=True) < 2:
+        # Work on differences directly. Rounding in a covariance matrix can
+        # give a frozen camera with two repeated positions a spurious axis.
+        cloud -= cloud[0].copy()
+        if np.linalg.matrix_rank(cloud) < 2:
             raise ValueError(f"{name} needs noncollinear points to estimate a rigid fit")
     if n < 30 or rows < 10:
         report["issues"].append(f"Only {n} shared points across {rows} rows support the new fit")
@@ -592,11 +606,17 @@ def static_offset(p, base, valid, labels):
 def check_registration(
     views, source, metadata, intrinsics, distortion, good, report, *, labels=None
 ):
-    """Check transformed measurements against the reference before frame-wise correction."""
+    """Check the spatial fit before frame corrections and return reasons to refit.
+
+    A timing discrepancy or insufficient shared tracking alone cannot be
+    remedied by estimating a different rigid transform. Keep those warnings
+    in the overall QC decision even when the spatial fit passes.
+    """
     ref = report["reference"]
     issues = report["issues"]
     limits = report["limits"]
-    transforms = _transforms(metadata, views, ref, issues)
+    spatial = []
+    transforms = _transforms(metadata, views, ref, spatial)
     results = report["registration"] = {}
     columns = [labels.index(k) for k in report["nodes"]] if labels is not None else slice(None)
     base = tracks = None
@@ -625,18 +645,19 @@ def check_registration(
                 and motion["best_correlation"] - motion["zero_correlation"] >= 0.03
             ):
                 issues.append(f"{name} movement best matches {ref} at offset {lag:+d} rows")
-        valid = (
+        common = (
             np.isfinite(p).all(2)
             & np.isfinite(base).all(2)
             & (views[name][..., 3] > 0.65)
             & (views[ref][..., 3] > 0.65)
         )
+        valid = common & (p[..., 2] > 0)
         if labels is not None:
             offset = static_offset(p, base, valid, labels)
             if offset is not None:
                 record["static_offset"] = offset
                 if offset["magnitude_mm"] > limits["max_median_3d_mm"]:
-                    issues.append(
+                    spatial.append(
                         f"{name} estimated global offset from {ref} is {offset['magnitude_mm']:.1f} mm "
                         f"across {len(offset['nodes'])} keypoints"
                     )
@@ -645,7 +666,11 @@ def check_registration(
         count = int(valid.any(1).sum())
         record.update(pairs=n, rows=count)
         if n < 30 or count < 10:
-            issues.append(f"{name} has too few common high-confidence points to check registration")
+            native = common[:, columns]
+            if native.sum() >= 30 and native.any(1).sum() >= 10:
+                spatial.append(f"{name} transform places too many points behind {ref}")
+            else:
+                issues.append(f"{name} has too few common high-confidence points to check registration")
             continue
         xyz = p[:, columns][valid]
         delta = xyz - base[:, columns][valid]
@@ -665,10 +690,46 @@ def check_registration(
             record["median_3d_mm"] > limits["max_median_3d_mm"]
             or record["median_reprojection_px"] > limits["max_median_reprojection_px"]
         ):
-            issues.append(
+            spatial.append(
                 f"{name} registration to {ref} has median error "
                 f"{record['median_reprojection_px']:.1f} px, {record['median_3d_mm']:.1f} mm"
             )
+    issues.extend(spatial)
+    return spatial
+
+
+def _screen_supplied(path, views, source, intrinsics, distortion, good, report, labels):
+    """Evaluate the supplied rig on the paired observations before doing the merge.
+
+    Registration QC only needs the camera measurements and transforms.
+    Rejecting a saved fit here avoids running the full postprocessor twice.
+    Only errors reading the transform file itself qualify for this recovery.
+    """
+    report["supplied_file"] = Path(path).name
+    ref = report["reference"]
+    candidate = dict(report, issues=[])
+    reasons = []
+    try:
+        meta = dict(cameras=list(views), reference_camera=ref, transforms=toml.load(path))
+        matrices = _transforms(meta, views, ref, reasons)
+    except (OSError, ValueError, SyntaxError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        # Keep local directory names out of the merged metadata.
+        message = exc.strerror if isinstance(exc, OSError) else str(exc)
+        reasons.append(f"Invalid supplied transform ({type(exc).__name__}): {message}")
+    if not reasons:
+        reasons = check_registration(
+            views, source, meta, intrinsics, distortion, good, candidate, labels=labels
+        )
+        if not reasons:
+            report["registration"] = candidate["registration"]
+            report["issues"].extend(candidate["issues"])
+            return matrices
+        report["supplied_registration"] = candidate["registration"]
+
+    # A rejected candidate remains in the audit trail, not in the final issues.
+    report.update(supplied_issues=reasons, refit_attempted=True, transform_source="session_fit")
+    LOG.warning("Refitting after supplied registration failed QC: %s", " ".join(reasons))
+    return None
 
 
 def _write_triggers(path, cameras, timing, frame_ids, idx):
@@ -721,6 +782,7 @@ def _record_alignment(path, meta, report):
         registration_qc=dict(
             status="review" if report["issues"] else "pass",
             transform_source=report["transform_source"],
+            refit_attempted=report["refit_attempted"],
             offset_definition="camera minus reference in reference XYZ, before frame corrections",
             static_offset_subtracted=False,
             cameras={
@@ -730,6 +792,9 @@ def _record_alignment(path, meta, report):
             },
         ),
     )
+    for key in ("supplied_file", "supplied_issues"):
+        if key in report:
+            extra["registration_qc"][key] = report[key]
     if "conservative_cable" in report:
         extra["conservative_cable"] = report["conservative_cable"]
     if meta.keys() & extra.keys():
@@ -771,7 +836,7 @@ def checked_registration(
     register, config_path, session, videos, mode, *, correct_camera_timing=False,
     conservative_cable=False, **kwargs
 ):
-    """Stage the two merge files until checks pass or the warning policy accepts them."""
+    """Check a supplied registration first, refitting once on supported three-view rigs."""
     if mode not in ("warn", "strict", "off"):
         raise ValueError("alignment_check must be warn, strict or off")
     if type(correct_camera_timing) is not bool or (
@@ -809,12 +874,14 @@ def checked_registration(
             or not set(cameras) <= set(kwargs["distortion_coefficients"])
         ):
             raise ValueError("Expected distinct videos, reference and intrinsics for every camera")
+        path = kwargs["transforms_path"] or None
         report.update(
             reference=ref,
             limits=_limits(config),
             nodes=config["incl_kpoints_fit_transform"],
             cameras=cameras,
-            transform_source="supplied" if kwargs["transforms_path"] else "session_fit",
+            transform_source="supplied" if path else "session_fit",
+            refit_attempted=False,
         )
         pairing = {}
         t, good = check_clock(
@@ -854,7 +921,16 @@ def checked_registration(
                     source, kwargs["kpoints_save_dir"], stage, views, camera, idx
                 )
                 fit_views[camera] = views[camera][:, cols]
-            if kwargs["transforms_path"] is None:
+            checked = None
+            if path and len(views) == 3:
+                checked = _screen_supplied(
+                    path, views, source, kwargs["intrinsics_matrix"],
+                    kwargs["distortion_coefficients"], good, report, order,
+                )
+                if checked is None:
+                    path = None
+            kwargs["transforms_path"] = path
+            if path is None:
                 _fit_support(
                     fit_views,
                     source,
@@ -879,16 +955,21 @@ def checked_registration(
             meta = toml.load(stage / (MERGED + ".toml"))
             if "kpoints" in meta and meta["kpoints"]["node_names"] != order:
                 raise ValueError("Merged labels differ from the input keypoints")
-            check_registration(
-                views,
-                source,
-                meta,
-                kwargs["intrinsics_matrix"],
-                kwargs["distortion_coefficients"],
-                good,
-                report,
-                labels=order,
-            )
+            if checked is None:
+                check_registration(
+                    views, source, meta, kwargs["intrinsics_matrix"],
+                    kwargs["distortion_coefficients"], good, report, labels=order,
+                )
+            else:
+                # Verify the merger used the exact rotations and translations we checked.
+                actual = _transforms(meta, views, ref, report["issues"])
+                if any(
+                    not np.array_equal(a, b)
+                    for c in checked
+                    for a, b in zip(checked[c], actual[c], strict=True)
+                ):
+                    raise ValueError("Merged transforms differ from the supplied registration checked")
+            LOG.info("Registration source: %s", report["transform_source"])
             if report["issues"]:
                 message = " ".join(report["issues"]) + f" See {directory / REPORT}"
                 if mode == "strict":

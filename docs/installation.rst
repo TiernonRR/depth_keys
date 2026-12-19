@@ -28,6 +28,7 @@ Check the commands before processing data::
 
 The 2D stage requests CUDA in its SLEAP-NN command. Run that stage on a
 GPU-enabled compute node; the 3D stage can run separately after inference.
-You will also need trained centroid and centered-instance model directories,
-camera intrinsics, and (for multiview registration) camera transforms. See
-:doc:`configuration` for the paths and file formats.
+You need trained centroid and centered-instance models for the 2D stage
+and camera intrinsics for the 3D stage. A three-camera merge can fit a
+registration from the session. See :doc:`configuration` for the paths
+and file formats.

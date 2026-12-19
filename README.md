@@ -68,8 +68,9 @@ SSH into a PACE login node:
     REPO_PATH=<path_to_your_repository>
     export DEPTHKEYS_CONFIG="${REPO_PATH}/example_configs/default/config.toml"
     export DEPTHKEYS_SKELETON="${REPO_PATH}/example_configs/default/skeleton.json"
-    export DEPTHKEYS_TRANSFORM="${REPO_PATH}/example_configs/default/avg_transforms.toml"
-    export DEPTHKEYS_NODES="${REPO_PATH}$/example_configs/default/nodes.toml"
+    # Optional with three cameras. Leave unset to fit this session.
+    # export DEPTHKEYS_TRANSFORM="/path/to/rigid_transforms.toml"
+    export DEPTHKEYS_NODES="${REPO_PATH}/example_configs/default/nodes.toml"
     export DEPTHKEYS_INTRINSICS="<path_to_instrinsics_toml_from_cammy>"
     export DEPTHKEYS_CENTROID_MODEL="<path_to_centroid_model>"
     export DEPTHKEYS_CI_MODEL="<path_to_kp_model>"
@@ -120,12 +121,11 @@ SSH into a PACE login node:
     ```
 
 For data that includes a cable, such as fiber photometry recordings, use
-`example_configs/default_cable/config_cable.toml` with the `nodes.toml`,
-`skeleton.json`, and `avg_transforms.toml` in the same directory. Set
-`DEPTHKEYS_CONFIG`, `DEPTHKEYS_NODES`, `DEPTHKEYS_SKELETON`, and
-`DEPTHKEYS_TRANSFORM` to these files. The config supplies the depth filters and
-post-processing stages. We suggest skipping `snout` in your predictions; the
-cable nodes and skeleton files omit it.
+`example_configs/default_cable/config_cable.toml` with the `nodes.toml`
+and `skeleton.json` in the same directory. Set `DEPTHKEYS_CONFIG`,
+`DEPTHKEYS_NODES` and `DEPTHKEYS_SKELETON` to these files. The config supplies
+the depth filters and post-processing stages. The cable nodes and skeleton
+files omit `snout`. Use your rig's camera intrinsics in either case.
 
 ### Checking timing and registration in a multiview merge
 
@@ -260,6 +260,41 @@ if timing["applied"]:
         source[start:stop] = -1  # missing, exclude before indexing
 ```
 
+#### Reusing a registration or refitting it
+
+For a checked three-camera merge, supply a standalone camera-to-reference
+transform TOML with `--transform-path` or `DEPTHKEYS_TRANSFORM`. The CLI
+option takes precedence. In Python pass `transforms_path`. Omit the path
+and unset the variable to fit the session directly.
+
+With `warn` or `strict`, depth-keys checks the saved matrices on the paired
+camera observations before merging. It keeps a valid registration and
+checks that the merge used those exact matrices. An unreadable, mismatched
+or non-rigid transform, excessive global offset, or excessive median 3D
+or reprojection error triggers one new Markovids rigid fit. The new fit
+uses the same camera pairing and must undergo the same checks. The saved
+transform file stays unchanged. Averaging rotations element by element
+can produce a non-rigid matrix, including in the bundled cable example.
+
+Clock or motion discrepancies and insufficient tracking alone do not
+trigger a refit. A new fit needs shared, noncollinear observations.
+Strict mode withholds the merge if any check still needs review. Warn
+mode can publish a structurally valid result marked `review`. Automatic
+refitting is disabled with `off` and requires exactly three cameras.
+
+Read `[registration_qc]` in `merged_keypoints.toml` to see what was used.
+
+| `transform_source` | `refit_attempted` | Decision |
+|---|---|---|
+| `"supplied"` | `false` | Used the saved registration |
+| `"session_fit"` | `false` | Fitted the session directly |
+| `"session_fit"` | `true` | Rejected the supplied registration and fitted the session |
+
+The table includes `supplied_file` when available and `supplied_issues` for
+a rejected file. The actual matrices are in `[transforms]`. In
+`alignment_qc.json`, compare `supplied_registration` (when measurable) with
+`registration`. Check `published` and `issues` for the final decision.
+
 #### Checking for a global spatial offset
 
 The `[registration_qc]` table reports the transform source and the signed
@@ -272,9 +307,7 @@ if the offset were subtracted. An offset above the 3D limit triggers review.
 Large scatter or a changing offset can indicate that a fixed translation
 would leave substantial errors. The diagnostic never modifies a transform.
 
-Markovids estimates a rotation and translation on the configured nodes when
-you omit `--transform-path` and unset `DEPTHKEYS_TRANSFORM`. It currently
-needs three views for a new fit. With either a supplied or a new transform,
+With either a supplied or a new transform,
 the existing merge subtracts the mean XYZ offset from all points in a
 non-reference view on frames with at least five shared points scoring
 at least 0.6 after edge weighting. That step can absorb a translation on
@@ -330,20 +363,20 @@ and `DEPTHKEYS_INTRINSICS` to its camera intrinsics file. From the repo root run
 
 ```bash
 cfg=example_configs/default_cable
-env -u DEPTHKEYS_TRANSFORM depth-keys compute-keypoints "$SESSION" \
-  --compute-3d --conservative-cable --render --alignment-check warn \
+depth-keys compute-keypoints "$SESSION" \
+  --compute-3d --conservative-cable --render --alignment-check strict \
   --config-path "$cfg/config_cable.toml" --node-path "$cfg/nodes.toml" \
   --skeleton-path "$cfg/skeleton.json" --intrinsics-path "$DEPTHKEYS_INTRINSICS"
 ```
 
-This fits the rigid transforms once and reuses them for both trajectories.
-For a validated camera-to-reference rigid fit, pass its TOML explicitly
-with `--transform-path`. Averaged non-rigid matrices cannot be used for the
-conservative reconstruction. Check `alignment_qc.json`, including `published`
+Both trajectories use the same selected registration. Check
+`alignment_qc.json`, including `published`
 and `issues`, before using the results. The command replaces the merge on
 success and reuses existing v1 camera caches. If those came from different
 settings or their origin is uncertain, regenerate from matching v1 SLP files
-with `--force` on a working copy.
+with `--force` on a working copy. This also refreshes the derived 2D TOML
+and array caches. The input AVI movies and SLP predictions are read-only
+inputs to the 3D and rendering steps. Renders go to separate MP4 files.
 
 * Add `--correct-camera-timing` only for a confirmed mismatch. The same
   pairing applies to the camera observations and the depth pixels used for

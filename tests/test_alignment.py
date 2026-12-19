@@ -191,12 +191,21 @@ def call(f, mode="warn", register=None):
     return json.loads((f.folder / qc.REPORT).read_text())
 
 
+def supply(f):
+    """Use an actual transform file for the pre-merge camera checks."""
+    path = f.root / "saved rig.toml"
+    path.write_text(toml.dumps(f.meta["transforms"]))
+    f.options["transforms_path"] = str(path)
+    return path
+
+
 def test_good_alignment_passes_and_preserves_input(tmp_path):
     f = fixture(tmp_path)
     original = (f.folder / "ref.pkl.gz").read_bytes()
     r = call(f, "strict")
     assert r["published"] and r["status"] == "pass" and not r["issues"]
     assert r["transform_source"] == "session_fit"
+    assert not merge_metadata(f)["registration_qc"]["refit_attempted"]
     assert (f.folder / "merged_keypoints.h5").is_file() and (
         f.folder / "merged_keypoints.toml"
     ).is_file()
@@ -207,10 +216,12 @@ def test_good_alignment_passes_and_preserves_input(tmp_path):
 
 def test_errors_and_offsets_are_reported_separately(tmp_path):
     f = fixture(tmp_path, offset=-0.051, delay=5, translated=15.0)
-    f.options["transforms_path"] = "fixed.toml"
+    supply(f)
     with pytest.warns(UserWarning, match="offset"):
         r = call(f)
-    assert r["published"] and r["status"] == "review" and r["transform_source"] == "supplied"
+    assert r["published"] and r["status"] == "review" and r["refit_attempted"]
+    assert r["transform_source"] == "session_fit"
+    assert r["registration"] == r["supplied_registration"]  # fake returned the same bad fit
     rec = r["registration"][CAMS[0]]
     assert rec["motion"]["shift_rows"] == 5
     assert rec["median_reprojection_px"] > 8 and rec["median_3d_mm"] > 10
@@ -262,9 +273,10 @@ def test_incompatible_inputs_never_publish(tmp_path, problem):
 
 def test_missing_support_reported(tmp_path):
     f = fixture(tmp_path, confidence=0.2)
-    f.options["transforms_path"] = "supplied.toml"
+    supply(f)
     with pytest.warns(UserWarning, match="too few"):
         result = call(f)
+    assert not result["refit_attempted"] and result["transform_source"] == "supplied"
     assert result["registration"]["far"] == {"motion": None, "pairs": 0, "rows": 0}
 
 
@@ -298,6 +310,8 @@ def test_custom_limits_and_invalid_policy(tmp_path):
     with f.config.open("a") as g:
         g.write("[alignment_checks]\nmax_median_reprojection_px=13.0\n")
     assert call(f)["status"] == "pass"
+    supply(f)
+    assert not call(f, "strict")["refit_attempted"]
     with pytest.raises(ValueError, match="alignment_check"):
         call(f, "force")
     for k, v in (("max_skew_ms", 0), ("max_skew_ms", "bad"), ("typo", 2)):
@@ -307,6 +321,7 @@ def test_custom_limits_and_invalid_policy(tmp_path):
 
 def test_legacy_and_single_camera_registration_keep_output_path(tmp_path):
     f = fixture(tmp_path)
+    f.options["transforms_path"] = "unreadable.toml"
     calls = []
 
     def direct(*args, **kwargs):
@@ -315,6 +330,19 @@ def test_legacy_and_single_camera_registration_keep_output_path(tmp_path):
     qc.checked_registration(direct, f.config, str(tmp_path), f.videos, "off", **f.options)
     qc.checked_registration(direct, f.config, str(tmp_path), f.videos[:1], "warn", **f.options)
     assert calls == [f.options, f.options]
+
+
+def test_two_views_do_not_attempt_three_camera_fit(tmp_path):
+    f = fixture(tmp_path, translated=30.0)
+    f.videos.pop()
+    f.meta["cameras"].remove("far")
+    del f.meta["transforms"][str(("far", REF))]
+    supply(f)
+    with pytest.raises(ValueError, match="requires review"):
+        call(f, "strict")
+    report = json.loads((f.folder / qc.REPORT).read_text())
+    assert not report["published"] and not report["refit_attempted"]
+    assert report["transform_source"] == "supplied" and "fit_support" not in report
 
 
 def test_rows_follow_sleap_frame_indices_and_gaps(tmp_path):
@@ -330,6 +358,8 @@ def test_rows_follow_sleap_frame_indices_and_gaps(tmp_path):
 
 
 def test_alignment_policy_is_available_in_cli_and_batch(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEPTHKEYS_TRANSFORM", raising=False)
+    monkeypatch.delenv("DEPTHKEYS_TRANSFORM_PATH", raising=False)
     nodes = tmp_path / "nodes.toml"
     nodes.write_text('nodes=["hip"]\n')
     calls = []
@@ -368,6 +398,9 @@ def test_alignment_policy_is_available_in_cli_and_batch(tmp_path, monkeypatch):
     )
     assert batch.exit_code == 0 and "--alignment-check strict" in batch.output
     assert "--transform-path" not in batch.output
+    monkeypatch.setenv("DEPTHKEYS_TRANSFORM", "rig.toml")
+    batch = runner.invoke(cli, ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d"])
+    assert batch.exit_code == 0 and "--transform-path rig.toml" in batch.output
 
 
 def change_column(path, camera, field, modify):
@@ -420,7 +453,7 @@ def test_only_compare_elapsed_device_times(tmp_path):
 
 def test_shift_uses_only_images_even_when_depth_is_missing(tmp_path):
     f = fixture(tmp_path, delay=4)
-    f.options["transforms_path"] = "supplied.toml"
+    supply(f)
     file = f.folder / (CAMS[0] + ".pkl.gz")
     a = joblib.load(file)
     a[..., 2] = np.nan
@@ -534,13 +567,147 @@ def merge_metadata(f):
     return toml.load(f.folder / "merged_keypoints.toml")
 
 
+@pytest.mark.parametrize("mode", ["warn", "strict"])
+@pytest.mark.parametrize("tx,refit", [(1.0, False), (7.0, True), (30.0, True)])
+def test_select_one_rig_after_pairing_and_preserve_its_provenance(tmp_path, mode, tx, refit):
+    f = fixture(tmp_path, offset=-0.04, delay=4, translated=tx)
+    path = supply(f)
+    saved = path.read_bytes()
+    f.options["correct_camera_timing"] = True
+    calls = []
+
+    def merge(config, session, **kwargs):
+        calls.append(kwargs["transforms_path"])
+        # Both supplied QC and the actual fit must use the paired camera rows.
+        assert Path(kwargs["kpoints_save_dir"]).is_absolute()
+        if kwargs["transforms_path"] is None:
+            f.meta["transforms"][str((CAMS[0], REF))][1][0] = 0.0
+        f.run(config, session, **kwargs)
+
+    result = call(f, mode, merge)
+    assert calls == [None if refit else str(path)]  # no wasted first merge
+    assert path.read_bytes() == saved
+    assert result["published"] and not result["issues"] and result["status"] == "pass"
+    meta = merge_metadata(f)
+    reg = meta["registration_qc"]
+    assert reg["status"] == "pass"
+    assert reg["refit_attempted"] is result["refit_attempted"] is refit
+    assert reg["supplied_file"] == result["supplied_file"] == path.name
+    source = "session_fit" if refit else "supplied"
+    assert reg["transform_source"] == result["transform_source"] == source
+    assert meta["transforms"] == f.meta["transforms"]
+    assert meta["time_alignment"]["cameras"][CAMS[0]]["applied_offset_rows"] == 4
+    assert result["registration"][CAMS[0]]["median_3d_mm"] == pytest.approx(0 if refit else tx)
+    if refit:
+        assert result["fit_support"]["rows"] == len(f.t) - 4
+        assert result["supplied_registration"][CAMS[0]]["median_3d_mm"] == pytest.approx(tx)
+        assert reg["supplied_issues"] == result["supplied_issues"]
+        assert any("median error" in issue for issue in reg["supplied_issues"])
+    else:
+        assert "fit_support" not in result and "supplied_issues" not in reg
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        np.testing.assert_array_equal(h["frame_id"], np.arange(len(f.t)) + 90)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["absent", "parse", "camera", "nonrigid", "reflection", "behind", "strings", "list_key"],
+)
+def test_invalid_supplied_file_uses_checked_refit(tmp_path, problem):
+    f = fixture(tmp_path)
+    path = supply(f)
+    matrices = toml.load(path)
+    key = str(("far", REF))
+    if problem == "absent":
+        path.unlink()
+    elif problem == "parse":
+        path.write_text("bad = [invalid")
+    else:
+        if problem == "camera":
+            del matrices[key]
+        elif problem == "behind":
+            matrices[key][1][2] = -1000.0
+        elif problem == "strings":
+            matrices[key][1] = ["0", "0", "0"]
+        elif problem == "list_key":
+            matrices[str(["far", REF])] = matrices.pop(key)
+        else:
+            matrices[key][0][0][0] = 0.99 if problem == "nonrigid" else -1.0
+        path.write_text(toml.dumps(matrices))
+    result = call(f, "strict")
+    assert result["refit_attempted"] and result["transform_source"] == "session_fit"
+    assert result["status"] == "pass" and result["fit_support"]["rows"] == len(f.t)
+    reg = merge_metadata(f)["registration_qc"]
+    assert reg["supplied_issues"] == result["supplied_issues"]
+    if problem == "behind":
+        assert "behind" in reg["supplied_issues"][0]
+    assert str(tmp_path) not in str(reg)
+
+
+def test_clock_warning_does_not_refit_or_disappear(tmp_path):
+    f = fixture(tmp_path, offset=-0.04)
+    supply(f)
+    f.options["correct_camera_timing"] = True
+    with pytest.warns(UserWarning, match="No camera timing correction applied"):
+        r = call(f)
+    assert not r["refit_attempted"] and r["transform_source"] == "supplied"
+    assert r["time_alignment"]["status"] == "declined"
+    timing_issues = r["issues"]
+    # Even a successful spatial fallback may not clear the unrelated timing issue.
+    f.meta["transforms"][str(("far", REF))][1][0] = 25.0
+    supply(f)
+    f.meta["transforms"][str(("far", REF))][1][0] = 0.0
+    with pytest.raises(ValueError, match="No camera timing correction applied"):
+        call(f, "strict")
+    r = json.loads((f.folder / qc.REPORT).read_text())
+    assert not r["published"] and r["refit_attempted"] and r["issues"] == timing_issues
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_bad_or_impossible_refit_preserves_previous_merge(tmp_path, frozen):
+    f = fixture(tmp_path, translated=30)
+    supply(f)
+    if frozen:
+        path = f.folder / (CAMS[0] + ".pkl.gz")
+        data = joblib.load(path)
+        data[:] = data[0]
+        joblib.dump(data, path)
+    prior = [f.folder / ("merged_keypoints" + suffix) for suffix in (".toml", ".h5")]
+    for path in prior:
+        path.write_bytes(b"old merge")
+    with pytest.raises(ValueError, match="noncollinear" if frozen else "requires review"):
+        call(f, "strict")
+    result = json.loads((f.folder / qc.REPORT).read_text())
+    assert not result["published"] and result["status"] == "failed"
+    assert result["supplied_issues"] and result["refit_attempted"]
+    assert all(path.read_bytes() == b"old merge" for path in prior)
+
+
+def test_unrelated_failures_are_never_retried_as_a_calibration_problem(tmp_path):
+    f = fixture(tmp_path)
+    path = supply(f)
+    calls = []
+
+    def failing(*a, **kw):
+        calls.append(kw["transforms_path"])
+        raise OSError("Disk full")
+
+    with pytest.raises(OSError, match="Disk full"):
+        call(f, "strict", failing)
+    assert calls == [str(path)]
+    f.meta["transforms"][str(("far", REF))][1][0] = 1.0
+    with pytest.raises(ValueError, match="Merged transforms differ"):
+        call(f, "strict")
+    assert not (f.folder / "merged_keypoints.h5").exists()
+
+
 @pytest.mark.parametrize("shift", [4, -5, 8, 9, -10, 25, -25, 120, -120])
 def test_only_requested_view_changes_at_merge_and_pairing_is_reversible(tmp_path, shift):
     f = fixture(tmp_path, offset=-shift / 100, delay=shift, n=max(300, 25 * abs(shift)))
     # The second landmark isn't used for registration. Its data and confidence
     # still need to move with the rest of the view.
     f.config.write_text('reference_camera="ref"\nincl_kpoints_fit_transform=["back"]\n')
-    f.options["transforms_path"] = "saved.toml"
+    supply(f)
     clock = tmp_path / "_proc/timestamps.txt"
     t = f.t.copy()
     t[133:] += 0.08
@@ -642,7 +809,8 @@ def test_only_requested_view_changes_at_merge_and_pairing_is_reversible(tmp_path
 @pytest.mark.parametrize("delay", [0, 29, -25])
 def test_large_clock_proposal_needs_independent_movement_confirmation(tmp_path, delay):
     f = fixture(tmp_path, delay=delay, offset=-0.25, n=500)
-    f.options.update(transforms_path="stored.toml", correct_camera_timing=True)
+    supply(f)
+    f.options.update(correct_camera_timing=True)
     with pytest.warns(UserWarning, match="No camera timing correction applied"):
         result = call(f)
     log = merge_metadata(f)["time_alignment"]
@@ -658,14 +826,16 @@ def test_large_clock_proposal_needs_independent_movement_confirmation(tmp_path, 
 def test_offset_is_across_all_landmarks_and_diagnostic_only(tmp_path):
     f = fixture(tmp_path, translated=-14.0)
     f.config.write_text('reference_camera="ref"\nincl_kpoints_fit_transform=["hip"]\n')
-    f.options.update(transforms_path="stored.toml", correct_camera_timing=True)
+    supply(f)
+    f.options.update(correct_camera_timing=True)
     with pytest.warns(UserWarning, match="global offset"):
         q = call(f)
     meta = merge_metadata(f)
     assert meta["transforms"] == f.meta["transforms"]
     assert meta["time_alignment"]["status"] == "within_tolerance"
     reg = meta["registration_qc"]
-    assert reg["transform_source"] == "supplied" and not reg["static_offset_subtracted"]
+    assert reg["transform_source"] == "session_fit" and not reg["static_offset_subtracted"]
+    assert reg["refit_attempted"] and "global offset" in reg["supplied_issues"][0]
     info = reg["cameras"][CAMS[0]]
     assert info == q["registration"][CAMS[0]]["static_offset"]
     assert info["nodes"] == ["back", "hip"] and info["pairs"] == len(f.t) * 2
@@ -693,7 +863,7 @@ def test_uncertain_time_never_changes_any_view(tmp_path, reason):
     shift = 17 if reason == "too_large" else 4
     f = fixture(tmp_path, offset=-shift / 100, delay=0 if reason == "clock_only" else shift)
     clock = tmp_path / "_proc/timestamps.txt"
-    f.options.update(transforms_path="stored.toml", correct_camera_timing=True)
+    f.options.update(correct_camera_timing=True)
     if reason == "ambiguous":
         change_column(clock, "far", "system_timestamp", lambda a: a.__isub__(0.04))
     elif reason == "unstable":
@@ -721,14 +891,17 @@ def test_uncertain_time_never_changes_any_view(tmp_path, reason):
             drop="frame_id" if reason == "missing_id" else "system_timestamp",
         )
     elif reason == "static":
-        p = f.folder / (CAMS[0] + ".pkl.gz")
-        x = joblib.load(p)
+        # No movement in any view. A frozen camera against moving peers also
+        # creates a real spatial mismatch and is tested separately.
+        x = joblib.load(f.folder / (REF + ".pkl.gz"))
         x[:] = x[0]
-        joblib.dump(x, p)
+        for camera in CAMS:
+            joblib.dump(x, f.folder / (camera + ".pkl.gz"))
     elif reason == "two_cameras":
         f.videos.pop()
         f.meta["cameras"].remove("far")
         f.meta["transforms"].pop(str(("far", REF)))
+    supply(f)
 
     def unchanged(config, session, **kwargs):
         assert kwargs["kpoints_save_dir"] == f.folder.name

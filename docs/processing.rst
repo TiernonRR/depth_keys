@@ -20,7 +20,8 @@ their paths in your shell::
    export DEPTHKEYS_CONFIG="/path/to/my_config.toml"
    export DEPTHKEYS_NODES="/path/to/my_nodes.toml"
    export DEPTHKEYS_SKELETON="/path/to/my_skeleton.json"
-   export DEPTHKEYS_TRANSFORM="/path/to/my_transforms.toml"
+   # Optional for three cameras
+   # export DEPTHKEYS_TRANSFORM="/path/to/my_transforms.toml"
    export DEPTHKEYS_INTRINSICS="/path/to/intrinsics.toml"
    export DEPTHKEYS_CENTROID_MODEL="/path/to/centroid_model"
    export DEPTHKEYS_CI_MODEL="/path/to/centered_instance_model"
@@ -45,11 +46,32 @@ same processing commands::
    export DEPTHKEYS_CONFIG="/path/to/example_configs/default_cable/config_cable.toml"
    export DEPTHKEYS_NODES="/path/to/example_configs/default_cable/nodes.toml"
    export DEPTHKEYS_SKELETON="/path/to/example_configs/default_cable/skeleton.json"
-   export DEPTHKEYS_TRANSFORM="/path/to/example_configs/default_cable/avg_transforms.toml"
 
 The config supplies the recording's depth filters and post-processing stages.
 Explicit CLI path options override the corresponding environment variables.
-Stage flags are required; without them the command does not process any stage.
+Select at least one processing stage.
+
+Three-camera registration
+-------------------------
+
+Use a standalone rigid transform TOML to try a stored calibration first::
+
+   depth-keys compute-keypoints /path/to/session_001 --compute-3d \
+      --transform-path /path/to/my_transforms.toml --alignment-check strict
+
+The default ``warn`` policy and ``strict`` both check a supplied registration
+after any requested timing correction. An unusable transform or failed
+spatial check triggers a single new fit on the same paired data. Clock
+warnings alone do not trigger a spatial refit. Use ``strict`` to keep the
+previous merge if the checks still fail. With no transform path the
+pipeline fits the session directly. The ``off`` policy disables these checks.
+
+Read ``registration_qc.transform_source``, ``registration_qc.refit_attempted``
+and any ``registration_qc.supplied_issues`` in ``merged_keypoints.toml``.
+For an unsuccessful run check the latest ``alignment_qc.json``.
+
+Output files
+------------
 
 Outputs are written beside the AVIs::
 
@@ -60,4 +82,6 @@ Outputs are written beside the AVIs::
 Existing 2D and per-camera 3D files are reused. Add ``--force`` when you need
 to regenerate the selected stage's files, for example after changing a model
 or config. Rendering reads ``merged_keypoints.h5`` and its companion
-``merged_keypoints.toml`` from the 3D output directory.
+``merged_keypoints.toml`` from the 3D output directory. The 3D stage with
+``--force`` also rebuilds derived 2D caches from the SLP files. The 3D
+and rendering stages open source AVIs for reading and write separate outputs.

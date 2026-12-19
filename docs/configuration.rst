@@ -30,7 +30,7 @@ Files to provide
      - Pairs of node names joined in the 3D render.
    * - ``--transform-path`` / ``DEPTHKEYS_TRANSFORM``
      - :download:`avg_transforms.toml <../example_configs/default/avg_transforms.toml>`
-     - Camera-to-reference-camera rigid transforms for multiview registration.
+     - Camera-to-reference rigid transforms. Optional for three-camera fits.
    * - ``--intrinsics-path`` / ``DEPTHKEYS_INTRINSICS``
      - Your camera calibration TOML
      - Intrinsic matrices and distortion coefficients for the recorded cameras.
@@ -42,9 +42,9 @@ Files to provide
      - SLEAP-NN instance model for 2D inference.
 
 The model directories and intrinsics file are specific to your recording
-setup; they are not supplied by the example configs. The example transforms
-contain camera IDs and calibration values for one rig. Replace them with
-transforms measured for your cameras. Set ``--reference-camera`` (or
+setup. The example transforms contain camera IDs and calibration values for
+one rig. Supply a rigid registration measured for your cameras or leave
+the transform path unset for a three-view session fit. Set ``--reference-camera`` (or
 ``DEPTHKEYS_REFERENCE_CAMERA``) to the exact camera ID used in the AVI filename,
 intrinsics, config, and transforms.
 
