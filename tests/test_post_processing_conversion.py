@@ -335,10 +335,6 @@ def test_get_3d_kpoints_reports_missing_node_configuration(tmp_path, monkeypatch
         cc.get_3d_kpoints(str(avi), str(config))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="get_3d_kpoints does not close AutoReader when node validation raises after opening",
-)
 def test_get_3d_kpoints_closes_reader_when_validation_raises(tmp_path, monkeypatch):
     avi = tmp_path / "cam0.avi"
     avi.touch()
@@ -360,7 +356,6 @@ def test_get_3d_kpoints_closes_reader_when_validation_raises(tmp_path, monkeypat
     assert reader.closed
 
 
-@pytest.mark.xfail(strict=True, reason="get_3d_kpoints returns on empty 2D data without closing AutoReader")
 def test_get_3d_kpoints_closes_reader_for_empty_2d(tmp_path, monkeypatch):
     avi = tmp_path / "cam0.avi"
     avi.touch()
@@ -373,22 +368,14 @@ def test_get_3d_kpoints_closes_reader_for_empty_2d(tmp_path, monkeypatch):
     assert reader.closed
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "mismatched video/keypoint frame counts should process the shared minimum "
-        "and save output shaped (min(n_video, n_keypoints), nodes, 4)"
-    ),
-)
-def test_get_3d_kpoints_uses_shared_minimum_for_mismatched_frame_counts(tmp_path, monkeypatch):
+def test_get_3d_kpoints_uses_shared_minimum_only_without_clock(tmp_path, monkeypatch):
     avi = tmp_path / "cam0.avi"
     avi.touch()
     config = write_config(
         tmp_path / "config.toml",
         depth_params={"snout": {"patch_radius": 0, "agg_func": 50}},
     )
-    # The video has one frame more than the 2D predictions. The intended
-    # contract is to process the shared minimum rather than index past kpoints.
+    # Without a clock the standalone converter can recover a common prefix.
     write_2d_artifacts(
         tmp_path,
         "cam0",
@@ -401,11 +388,12 @@ def test_get_3d_kpoints_uses_shared_minimum_for_mismatched_frame_counts(tmp_path
     monkeypatch.setattr(cc.cv2, "bilateralFilter", lambda frame, **kw: frame)
     monkeypatch.setattr(cc, "tqdm", lambda values: values)
 
-    cc.get_3d_kpoints(
-        str(avi),
-        str(config),
-        bilateral_kwargs={"d": 1, "sigmaColor": 1, "sigmaSpace": 1},
-    )
+    with pytest.warns(UserWarning, match="shared prefix"):
+        cc.get_3d_kpoints(
+            str(avi),
+            str(config),
+            bilateral_kwargs={"d": 1, "sigmaColor": 1, "sigmaSpace": 1},
+        )
     output = joblib.load(tmp_path / "_kpoints_v0_3d" / "cam0.pkl.gz")
     assert output.shape == (1, 1, 4)
 
@@ -557,4 +545,56 @@ def test_example_config_drives_depth_conversion_without_mode_flag(
     assert output.shape == (2, len(nodes), 4)
     assert_allclose(output[..., 2], 100)
     assert toml.load(output_dir / "cam.toml")["node_names"] == nodes
+    assert reader.closed
+
+
+@pytest.mark.parametrize("failure", ["frames", "predictions", "timestamps", "decode"])
+def test_synchronized_conversion_checks_input_and_decoded_lengths(tmp_path, monkeypatch, failure):
+    avi = tmp_path / "cam0.avi"
+    avi.touch()
+    config = write_config(
+        tmp_path / "config.toml",
+        depth_params={"snout": {"patch_radius": 0, "agg_func": 50}},
+    )
+    times = "0\n" if failure == "timestamps" else "0\n0.01\n"
+    (tmp_path / "timestamps.txt").write_text("device_timestamp_ref\n" + times)
+    write_2d_artifacts(
+        tmp_path, "cam0", np.zeros((1 if failure == "predictions" else 2, 1, 3)), ["snout"],
+    )
+    reader = FakeReader(np.full((1 if failure == "frames" else 2, 2, 2), 10, dtype=np.float32))
+    monkeypatch.setattr(cc.vid.io, "AutoReader", lambda *a, **kw: reader)
+    if failure == "decode":
+        monkeypatch.setattr(reader, "get_frames", lambda _: reader.frames[:1])
+    with pytest.raises(ValueError, match="decoded" if failure == "decode" else "timestamp rows"):
+        cc.get_3d_kpoints(str(avi), str(config))
+    assert reader.closed
+    assert not list(tmp_path.glob("*3d/*pkl.gz"))
+
+
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_single_last_video_frame_is_preserved_or_reported(tmp_path, monkeypatch, unreadable):
+    avi = tmp_path / "cam0.avi"
+    avi.touch()
+    config = write_config(
+        tmp_path / "config.toml",
+        depth_params={"snout": {"patch_radius": 0, "agg_func": 50}},
+    )
+    (tmp_path / "timestamps.txt").write_text("device_timestamp_ref\n0\n0.01\n0.02\n")
+    write_2d_artifacts(tmp_path, "cam0", np.zeros((3, 1, 3)), ["snout"])
+    reader = FakeReader(np.full((3, 2, 2), 10, dtype=np.float32))
+    reader.frames[-1] = 27
+    monkeypatch.setattr(cc.vid.io, "AutoReader", lambda *a, **kw: reader)
+    monkeypatch.setattr(cc.vid.util, "fill_holes", lambda frame: frame)
+    monkeypatch.setattr(cc.cv2, "bilateralFilter", lambda frame, **kwargs: frame)
+    monkeypatch.setattr(reader, "get_frames", lambda rows: (
+        (None if unreadable else reader.frames[-1]) if len(rows) == 1 else reader.frames[:2]
+    ))
+    args = dict(batch_size=2, bilateral_kwargs={})
+    if unreadable:
+        with pytest.raises(ValueError, match="could not read video at row 2"):
+            cc.get_3d_kpoints(str(avi), str(config), **args)
+    else:
+        cc.get_3d_kpoints(str(avi), str(config), **args)
+        data = joblib.load(next(tmp_path.glob("*3d/cam0.pkl.gz")))
+        assert_allclose(data[:, 0, 2], [10, 10, 27])
     assert reader.closed

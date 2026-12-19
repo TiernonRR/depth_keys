@@ -72,7 +72,10 @@ def process_directory(
     compute_3d=True,
     render=True,
     force=False,
-    output_dirs = {}
+    output_dirs = {},
+    alignment_check="warn",
+    correct_camera_timing=False,
+    conservative_cable=False,
 ):
     """Run selected keypoint and visualization stages for a session directory.
 
@@ -96,6 +99,9 @@ def process_directory(
         render: Whether to create both visualization videos.
         force: Whether to regenerate existing 2D and 3D files for selected stages.
         output_dirs: Optional overrides for keypoint directory names.
+        alignment_check: Multiview check policy passed to the 3D stage.
+        correct_camera_timing: Align one camera to the unchanged timeline during merge.
+        conservative_cable: Add the optional Helios cable trajectory.
     """
     from depth_keys.experiment.trial import Trial
     logger = logging.getLogger(__name__)
@@ -112,7 +118,7 @@ def process_directory(
         logger.info(f"Processing videos in {source_directory}: {video_paths}")
 
     trial = Trial(
-        trial_id=source_directory,
+        trial_id=os.path.abspath(source_directory),
         video_paths=video_paths,
         version_num=version_num,
         base_dir=os.path.dirname(source_directory),
@@ -142,6 +148,9 @@ def process_directory(
         trial.compute_3d_keypoints(
             registration_config_path=registration_config_path,
             force=force,
+            alignment_check=alignment_check,
+            correct_camera_timing=correct_camera_timing,
+            conservative_cable=conservative_cable,
         )
     
     # visualize: render keypoint overlay + 3D matplotlib video
@@ -153,4 +162,5 @@ def process_directory(
             output_dir=renders_output_path, # do we want custome output render dir
             skeleton_json_path=skeleton_path,
             alt_key_path=alt_key_path,
+            conservative_cable=conservative_cable,
         )

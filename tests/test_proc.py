@@ -94,8 +94,8 @@ def test_process_directory_discovers_sorted_videos_and_runs_selected_stages(tmp_
     assert init["keypoints3d_output_path"].endswith("_proc/three_3")
     assert calls[1:] == [
         ("2d", {"ci_model_path": "ci", "centroid_model_path": "centroid", "force": force}),
-        ("3d", {"registration_config_path": "reg.toml", "force": force}),
-        ("render", {"matplot_viz": True, "overlay_viz": True, "output_dir": str(source / "_proc" / "renders"), "skeleton_json_path": "skeleton.json", "alt_key_path": str(source / "_proc" / "three_3" / "merged_keypoints.h5")}),
+        ("3d", {"registration_config_path": "reg.toml", "force": force, "alignment_check": "warn", "correct_camera_timing": False, "conservative_cable": False}),
+        ("render", {"matplot_viz": True, "overlay_viz": True, "output_dir": str(source / "_proc" / "renders"), "skeleton_json_path": "skeleton.json", "alt_key_path": str(source / "_proc" / "three_3" / "merged_keypoints.h5"), "conservative_cable": False}),
     ]
 
 

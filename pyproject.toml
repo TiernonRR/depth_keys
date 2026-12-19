@@ -10,6 +10,11 @@ requires-python = ">=3.12,<3.14"
 
 # The Core Dependencies
 dependencies = [
+    "numpy",
+    "opencv-python-headless",
+    "h5py",
+    "joblib",
+    "tifffile",
     "scikit-learn",
     "numba",
     "scikit-image",
@@ -23,9 +28,11 @@ dependencies = [
 
 # Optional: Tools for development (install via `pip install .[dev]`)
 [project.optional-dependencies]
+cable = ["av>=15", "scipy>=1.13"]
 dev = [
     "ipykernel",
     "pytest>=8",
+    "pytest-cov>=6",
 ]
 
 [project.scripts]

@@ -132,7 +132,10 @@ class Trial:
                 centroid_model_path=centroid_model_path,
             )
 
-    def compute_3d_keypoints(self, registration_config_path, force=False):
+    def compute_3d_keypoints(
+        self, registration_config_path, force=False, *, alignment_check="warn",
+        correct_camera_timing=False, conservative_cable=False,
+    ):
         """Convert 2D predictions to depth keypoints and register camera views.
 
         Uses the trial's videos, node names, intrinsics, and conversion settings.
@@ -144,7 +147,15 @@ class Trial:
             registration_config_path: Path to the TOML configuration used for
                 depth conversion and multiview registration.
             force: Whether to regenerate cached 2D arrays and per-camera 3D files.
+            alignment_check: Multiview quality policy. Use "warn" to report issues,
+                "strict" to withhold suspect merges, or "off" for the legacy path.
+            correct_camera_timing: Pair one camera's observations to the original
+                reference rows for the merge only, when clock and motion agree.
+            conservative_cable: Compute the additional guard_tapered trajectory.
         """
+        if conservative_cable and str(self.version_num) != "1":
+            raise ValueError("Conservative cable processing requires v1 keypoints")
+        from depth_keys.post_processing.alignment import checked_registration
         from markovids.vid.io import format_intrinsics
         from markovids.pcl.pipeline import registration_pipeline
 
@@ -177,9 +188,14 @@ class Trial:
         intrinsics_matrix, distortion_coeffs = format_intrinsics(
             toml.load(self.intrinsics_file)
         )
-        registration_pipeline(
+        checked_registration(
+            registration_pipeline,
             registration_config_path,
             use_data_dir,
+            self.video_paths,
+            alignment_check,
+            correct_camera_timing=correct_camera_timing,
+            conservative_cable=conservative_cable,
             kpoints_save_dir=os.path.basename(self.keypoints3d_output_path),
             intrinsics_matrix=intrinsics_matrix,
             distortion_coefficients=distortion_coeffs,
@@ -198,6 +214,7 @@ class Trial:
         matplot_save_name="matplotlib_render",
         skeleton_json_path="skeleton.json",
         alt_key_path=None,
+        conservative_cable=False,
         **overlay_kwargs,
     ):
         """Render merged 3D keypoints and optionally overlay them on video.
@@ -219,6 +236,7 @@ class Trial:
             skeleton_json_path: Path to the JSON skeleton edge definition.
             alt_key_path: Optional keypoint HDF5 file used by the overlay
                 renderer instead of its version-based default.
+            conservative_cable: Render both fits with shared axes and trigger labels.
             **overlay_kwargs: Additional arguments passed to the overlay
                 processor, such as ``n_frames``, ``batch_size``, ``raw``,
                 ``cam_by_conf``, ``frame_start``, ``frame_end``, and
@@ -252,6 +270,16 @@ class Trial:
                     "Dataset 'merged_keypoints_smooth' not found in keypoint H5."
                 )
             merged_keys = f["merged_keypoints_smooth"][()]
+            if conservative_cable:
+                if "merged_keypoints_conservative" not in f or "frame_id" not in f:
+                    raise ValueError(
+                        "Missing conservative trajectory or triggers. Run "
+                        "compute-keypoints --compute-3d --conservative-cable first."
+                    )
+                conservative = f["merged_keypoints_conservative"][:]
+                trigger = f["frame_id"][:]
+                if conservative.shape != merged_keys.shape or trigger.shape != (len(merged_keys),):
+                    raise ValueError("The original and conservative timelines differ")
 
         toml_file = os.path.join(kpoints_path, "merged_keypoints.toml")
 
@@ -263,6 +291,36 @@ class Trial:
             skeleton_definitions = json.load(f)
 
         skeleton_edges = utils.get_skeleton_edges(skeleton_definitions, node_names)
+
+        if conservative_cable:
+            if alt_key_path and not os.path.samefile(alt_key_path, h5_file):
+                raise ValueError("Paired renders must use the same merged file")
+            if overlay_kwargs.get("raw"):
+                raise ValueError("Paired renders compare the original smoothed and conservative fits")
+            limits = viz.shared_limits(merged_keys, conservative)
+            overlay_name = overlay_kwargs.pop("render_save_name", None) or (
+                f"keypoints_overlay_v{self.version_num}"
+            )
+            for xyz, key, title, suffix in (
+                (merged_keys, "merged_keypoints_smooth", "Original", ""),
+                (conservative, "merged_keypoints_conservative", "Conservative", "_conservative"),
+            ):
+                if matplot_viz:
+                    viz.render_3d_matplotlib(
+                        xyz, skeleton_edges, output_path=str(output_dir),
+                        save_name=matplot_save_name + suffix, max_frames=max_frames_matplot,
+                        fps=100, burn_in=0, triggers=trigger, title=title, limits=limits,
+                    )
+                if overlay_viz:
+                    viz.create_overlay_video(
+                        session_dir=os.path.join(self.base_dir, self.trial_id),
+                        version_num=self.version_num, reference_camera=reference_camera,
+                        intrinsics_file=self.intrinsics_file, conda_env_name=self.conda_env_name,
+                        output_path=str(output_dir), keypoint_file=h5_file,
+                        render_save_name=overlay_name + suffix, trajectory_key=key,
+                        title=title, shared_z_range=limits["depth_range"], **overlay_kwargs,
+                    )
+            return
 
         if matplot_viz:
             viz.render_3d_matplotlib(

@@ -206,6 +206,9 @@ class KeypointVideoProcessor:
         output_path: str = None,
         conda_env_name: Optional[str] = None,
         keypoint_file: Optional[str] = None,
+        trajectory_key: Optional[str] = None,
+        title: Optional[str] = None,
+        shared_z_range=None,
     ):
         """Set rendering options and load camera metadata for a session.
 
@@ -224,6 +227,9 @@ class KeypointVideoProcessor:
             output_path: Output directory; defaults to ``_proc/renders``.
             conda_env_name: Stored environment name; not used by this class.
             keypoint_file: Optional HDF5 file overriding the default keypoints.
+            trajectory_key: Explicit dataset for a paired render.
+            title: Display name of this trajectory.
+            shared_z_range: Common depth bounds for the two colorbars.
 
         Raises:
             FileNotFoundError: If ``keypoint_file`` is set but absent.
@@ -239,6 +245,11 @@ class KeypointVideoProcessor:
         )
         self.batch_size = batch_size
         self.raw = raw
+        self.trajectory_key = trajectory_key
+        self.title = title
+        self.shared_z_range = shared_z_range
+        self.triggers = None
+        self._panel = None
         self.save_name = render_save_name
         self.frame_start = frame_start
         self.frame_end = frame_end
@@ -308,17 +319,15 @@ class KeypointVideoProcessor:
 
         print(f"Loading keypoints from: {keypoint_file}")
 
-        if self.raw:
-            with h5py.File(keypoint_file, "r") as f:
-                _arr = f["merged_keypoints_raw"][()]
-                if self.cam_by_conf:
-                    self.conf = f["proj_point_conf"][()]
-
-        else:
-            with h5py.File(keypoint_file, "r") as f:
-                _arr = f["merged_keypoints_smooth"][()]
-                if self.cam_by_conf:
-                    self.conf = f["proj_point_conf"][()]
+        default = "merged_keypoints_raw" if self.raw else "merged_keypoints_smooth"
+        with h5py.File(keypoint_file, "r") as f:
+            _arr = f[self.trajectory_key or default][()]
+            if self.trajectory_key is not None:
+                self.triggers = f["frame_id"][:]
+                if self.triggers.shape != (len(_arr),):
+                    raise ValueError("One frame_id is required for each overlay pose")
+            if self.cam_by_conf:
+                self.conf = f["proj_point_conf"][()]
 
         # Load camera intrinsics using self.intrinsics_file
         intrinsics_matrix, _ = format_intrinsics(toml.load(self.intrinsics_file))
@@ -417,6 +426,11 @@ class KeypointVideoProcessor:
         if frames is not None and frames.size > 0:
             # AviReader returns (width, height), but we want (height, width) for OpenCV
             frame_size = (video_reader.frame_size[1], video_reader.frame_size[0])
+            if self.triggers is not None:
+                if frames.shape == frame_size and end_frame == start_frame + 1:
+                    frames = frames[None]
+                if frames.shape != (end_frame - start_frame, *frame_size):
+                    raise ValueError("Incomplete reference frames for paired cable render")
             print(f"Loaded {len(frames)} frames of size {frame_size}")
             return frames, frame_size
         else:
@@ -499,6 +513,9 @@ class KeypointVideoProcessor:
                 -1,
             )
 
+        # In paired mode, keep all labels outside the native depth image.
+        if self.triggers is not None and not self.cam_by_conf:
+            return frame_with_keypoints
         # Add camera name label
         if not self.cam_by_conf or conf is None:
             # Use self.reference_camera for the label
@@ -589,6 +606,33 @@ class KeypointVideoProcessor:
 
         return frame
 
+    def _paired_panel(self, image, row, low, high):
+        """Keep the trigger and optical Z scale outside the reference image."""
+        height, width = image.shape[:2]
+        white = (245, 248, 250)
+        if self._panel is None:
+            panel = np.full((height + 48, width + 120, 3), (46, 33, 23), dtype=np.uint8)
+            accent = (237, 181, 93) if self.title == "Original" else (189, 215, 74)
+            cv2.rectangle(panel, (14, 13), (19, 34), accent, -1)
+            cv2.putText(panel, self.title, (31, 31), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.72, white, 2, cv2.LINE_AA)
+            cv2.putText(panel, "Z (mm)", (width + 23, 31), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.52, white, 1, cv2.LINE_AA)
+            ramp = self.colormap(np.linspace(1, 0, height // 2))[:, 2::-1]
+            x, y = width + 16, height // 4 + 48
+            panel[y:y + len(ramp), x:x+15] = (255 * ramp[:, None]).astype("u1")
+            for value, dy in ((high, 12), ((high + low) / 2, len(ramp)//2 + 5),
+                              (low, len(ramp))):
+                cv2.putText(panel, f"{value:.1f}", (x + 24, y + dy),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, white, 1, cv2.LINE_AA)
+            self._panel = panel
+        panel = self._panel.copy()
+        panel[48:, :width] = image
+        label = f"Frame ID {self.triggers[row]}"
+        x = width - 16 - cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)[0][0]
+        cv2.putText(panel, label, (x, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, white, 1, cv2.LINE_AA)
+        return panel
+
     def process_frame_batch(
         self, frames, keypoints, start_idx, end_idx, min_z, max_z, video_writer
     ):
@@ -626,6 +670,9 @@ class KeypointVideoProcessor:
                 frame, frame_keypoints, normalizer, _conf
             )
 
+            if self.triggers is not None:
+                batch_frames.append(self._paired_panel(frame_with_keypoints, frame_idx, min_z, max_z))
+                continue
             frame_with_keypoints = self.add_colorbar_to_frame(
                 frame_with_keypoints, min_z, max_z
             )
@@ -672,6 +719,8 @@ class KeypointVideoProcessor:
                 )
         print(f"Output video will be saved to: {output_path}")
 
+        if self.triggers is not None:
+            frame_size = (frame_size[0] + 48, frame_size[1] + 120)
         writer = MP4Writer(
             output_path,
             frame_size=(frame_size[1], frame_size[0]),  # (width, height) for ffmpeg
@@ -734,6 +783,10 @@ class KeypointVideoProcessor:
         video_reader.get_file_info()
 
         try:
+            if self.triggers is not None and (
+                video_reader.nframes != len(self.triggers) or not np.isclose(video_reader.fps, 100)
+            ):
+                raise ValueError("Reference movie does not match the 100 Hz trigger timeline")
             self.determine_video_length(video_reader, keypoints)
 
             if self.frame_start is not None and self.frame_end is None:
@@ -748,7 +801,7 @@ class KeypointVideoProcessor:
                         "frame_start must be less than frame_end after clamping."
                     )
 
-            min_z, max_z = self.calculate_z_range(keypoints)
+            min_z, max_z = self.shared_z_range or self.calculate_z_range(keypoints)
 
             first_frames, frame_size = self.load_video_batch(video_reader, 0, 1)
             if frame_size is None:

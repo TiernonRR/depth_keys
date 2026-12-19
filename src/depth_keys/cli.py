@@ -50,12 +50,28 @@ def kpoint_params(func):
     @click.option("--reference-camera", type=str, default="Lucid Vision Labs-HTP003S-001-224500508", envvar="DEPTHKEYS_REFERENCE_CAMERA", show_envvar=True, )
     @click.option("--compute-2d", is_flag=True, help="Process 2d keypoints")
     @click.option("--compute-3d", is_flag=True, help="Process 3d keypoints")
+    @click.option("--alignment-check", type=click.Choice(["warn", "strict", "off"]), default="warn",
+                  envvar="DEPTHKEYS_ALIGNMENT_CHECK", show_envvar=True,
+                  help="Check timing and registration of 3D camera views. Strict mode withholds suspect merges.")
+    @click.option("--correct-camera-timing", is_flag=True, allow_from_autoenv=False,
+                  help="Pair one non-reference view when clocks and motion agree. Preserve the reference frame_id and clock. Log signed shifts in the merged TOML.")
+    @click.option("--conservative-cable", is_flag=True, allow_from_autoenv=False,
+                  help="Add the guard_tapered cable trajectory. With --render, render both fits.")
     @click.option("--render", is_flag=True, help="Render keypoint data")
     @click.option("--force", is_flag=True, help="Overwrite pre-existing data")
     @functools.wraps(func)
     # fmt: on
     def wrapper(*args, **kwargs):
         """Forward the Click options and arguments to the wrapped command."""
+        if kwargs.get("correct_camera_timing") and (
+            not kwargs["compute_3d"] or kwargs["alignment_check"] == "off"
+        ):
+            raise click.UsageError("--correct-camera-timing requires --compute-3d and alignment checks.")
+        if kwargs.get("conservative_cable"):
+            if not (kwargs["compute_3d"] or kwargs["render"]):
+                raise click.UsageError("--conservative-cable requires --compute-3d or --render.")
+            if kwargs["compute_3d"] and kwargs["alignment_check"] == "off":
+                raise click.UsageError("--conservative-cable requires alignment checks during merge.")
         return func(*args, **kwargs)
 
     return wrapper
@@ -87,6 +103,9 @@ def create_kpoint_batch(chk_dir,
                         reference_camera,
                         compute_2d,
                         compute_3d,
+                        alignment_check,
+                        correct_camera_timing,
+                        conservative_cable,
                         render,
                         force,
                         ncpus, 
@@ -112,13 +131,16 @@ def create_kpoint_batch(chk_dir,
         proc_sub_dir: Processed-video subdirectory within each session.
         ci_model_path: Centered-instance model path.
         centroid_model_path: Centroid model path.
-        intrinsics_path: Accepted intrinsics path; currently not forwarded.
+        intrinsics_path: Camera intrinsics for registration.
         transform_path: Optional registration transforms path.
         skeleton_path: Skeleton JSON path for rendering.
         node_path: TOML file containing ordered node names.
         reference_camera: Reference camera identifier.
         compute_2d: Whether to request 2D inference.
         compute_3d: Whether to request 3D conversion.
+        alignment_check: Quality policy for multiview 3D processing.
+        correct_camera_timing: Request a checked single-camera adjustment during merge.
+        conservative_cable: Add a conservative trajectory beside the standard merge.
         render: Whether to request visualizations.
         force: Whether to regenerate outputs for requested stages.
         ncpus: CPUs requested from Slurm.
@@ -148,10 +170,16 @@ def create_kpoint_batch(chk_dir,
         "--reference-camera": reference_camera,
         "--intrinsics-path": intrinsics_path
     }
+    param_dct = {key: value for key, value in param_dct.items() if value is not None}
     if compute_2d:
         param_dct["--compute-2d"] = None
     if compute_3d:
         param_dct["--compute-3d"] = None
+        param_dct["--alignment-check"] = alignment_check
+        if correct_camera_timing:
+            param_dct["--correct-camera-timing"] = None
+    if conservative_cable:
+        param_dct["--conservative-cable"] = None
     if render:
         param_dct["--render"] = None
     if force:
@@ -208,8 +236,8 @@ def create_kpoint_batch(chk_dir,
         iscomplete = check_directory(subdir, version_num=VERSION_NUM) # check what artefacts have been generated
 
         needs_2d = compute_2d and (force or not iscomplete["2d"])
-        needs_3d = compute_3d and (force or not iscomplete["3d"] or needs_2d)
-        needs_render = render and (force or not iscomplete["render"] or needs_3d)
+        needs_3d = compute_3d and (force or correct_camera_timing or conservative_cable or not iscomplete["3d"] or needs_2d)
+        needs_render = render and (force or conservative_cable or not iscomplete["render"] or needs_3d)
 
         if not any((needs_2d, needs_3d, needs_render)):
             continue
@@ -231,6 +259,8 @@ def create_kpoint_batch(chk_dir,
             session_params.pop("--compute-2d", None)
         if not needs_3d:
             session_params.pop("--compute-3d", None)
+            session_params.pop("--alignment-check", None)
+            session_params.pop("--correct-camera-timing", None)
         if not needs_render:
             session_params.pop("--render", None)
 
@@ -270,6 +300,9 @@ def compute_keypoints(
     reference_camera,
     compute_2d,
     compute_3d,
+    alignment_check,
+    correct_camera_timing,
+    conservative_cable,
     render,
     force,
 ):    
@@ -290,6 +323,9 @@ def compute_keypoints(
         reference_camera: Reference camera identifier.
         compute_2d: Whether to run SLEAP inference.
         compute_3d: Whether to convert and register keypoints.
+        alignment_check: Quality policy for multiview 3D processing.
+        correct_camera_timing: Request a checked single-camera adjustment during merge.
+        conservative_cable: Add a conservative trajectory beside the standard merge.
         render: Whether to render keypoint videos.
         force: Whether to regenerate existing files for requested stages.
     """
@@ -320,6 +356,9 @@ def compute_keypoints(
         node_names=node_names,
         compute_2d=compute_2d,
         compute_3d=compute_3d,
+        alignment_check=alignment_check,
+        correct_camera_timing=correct_camera_timing,
+        conservative_cable=conservative_cable,
         render=render,
         force=force,
         version_num=VERSION_NUM

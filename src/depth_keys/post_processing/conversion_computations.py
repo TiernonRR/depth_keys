@@ -1,3 +1,5 @@
+import csv
+from contextlib import closing
 import sleap_io as sio
 import os
 import joblib
@@ -204,6 +206,7 @@ def get_3d_kpoints(
 
     Raises:
         KeyError: If a node lacks required depth patch settings.
+        ValueError: If the synchronized inputs disagree or decoding is incomplete.
     """
     if reader_kwargs is None:
         reader_kwargs = {"threads": 2}
@@ -223,106 +226,151 @@ def get_3d_kpoints(
     
     os.makedirs(new_save_dir, exist_ok=True)
 
-    read_obj = vid.io.AutoReader(avi_file, **reader_kwargs)
-    nframes = read_obj.nframes
-    width, height = read_obj.frame_size
+    with closing(vid.io.AutoReader(avi_file, **reader_kwargs)) as read_obj:
+        nframes = read_obj.nframes
+        width, height = read_obj.frame_size
 
-    kpoint_file = os.path.join(avi_dir, kpoint_2d_save_dir, f"{cam}.pkl.gz")
-        
-    metadata_file = os.path.join(avi_dir, kpoint_2d_save_dir, f"{cam}.toml")
-    
-    print(kpoint_file)
-    print(metadata_file)
+        kpoint_file = os.path.join(avi_dir, kpoint_2d_save_dir, f"{cam}.pkl.gz")
 
-    metadata = toml.load(metadata_file)
-    new_metadata = copy.deepcopy(metadata)
+        metadata_file = os.path.join(avi_dir, kpoint_2d_save_dir, f"{cam}.toml")
 
-    new_metadata["z_valid_range"] = z_valid_range
-    new_metadata["depth_patch_parameters"] = depth_patch_parameters
-    
-    kpoints = joblib.load(kpoint_file)
+        print(kpoint_file)
+        print(metadata_file)
 
-    if kpoints.shape[0] == 0:
-        print(f"2D Keypoints for {avi_file} empty...")
-        return None
+        metadata = toml.load(metadata_file)
+        new_metadata = copy.deepcopy(metadata)
 
-    nbody_parts = kpoints.shape[1]
-    node_names = new_metadata.get("node_names", [])
-    missing_depth_nodes = sorted(set(node_names) - set(depth_patch_parameters.keys()))
-    if missing_depth_nodes:
-        raise KeyError(
-            "Missing depth patch parameters for node(s): "
-            + ", ".join(missing_depth_nodes)
-        )
+        new_metadata["z_valid_range"] = z_valid_range
+        new_metadata["depth_patch_parameters"] = depth_patch_parameters
 
-    # move it to 3d...
-    kpoints_3d = np.full((nframes, nbody_parts, 4), fill_value=np.nan, dtype=np.float32)
-    kpoints_3d[..., 0] = kpoints[..., 0]
-    kpoints_3d[..., 1] = kpoints[..., 1]
-    kpoints_3d[..., 3] = kpoints[..., 2]
+        kpoints = joblib.load(kpoint_file)
 
-    batches = range(0, nframes, batch_size)
+        expected = _clock_rows(avi_dir)
+        if expected is not None and metadata.get("camera", cam) != cam:
+            raise ValueError(f"{cam} and the prediction camera do not agree")
+        if kpoints.shape[0] == 0 and expected is None:
+            print(f"2D Keypoints for {avi_file} empty...")
+            return None
 
-    for _batch in tqdm(batches):
+        if expected is not None and (len(kpoints) != expected or nframes != expected):
+            raise ValueError(
+                f"{cam} has {len(kpoints)} prediction rows, {nframes} video frames "
+                f"and {expected} timestamp rows. Check the matching video and clock."
+            )
+        if len(kpoints) != nframes:
+            warnings.warn(
+                f"{cam} has {len(kpoints)} prediction rows for {nframes} frames and no clock. "
+                "Using only their shared prefix.",
+                UserWarning,
+                stacklevel=2,
+            )
+            nframes = min(nframes, len(kpoints))
+            kpoints = kpoints[:nframes]
 
-        working_range = range(_batch, min(_batch + batch_size, nframes))
+        nbody_parts = kpoints.shape[1]
+        node_names = new_metadata.get("node_names", [])
+        missing_depth_nodes = sorted(set(node_names) - set(depth_patch_parameters.keys()))
+        if missing_depth_nodes:
+            raise KeyError(
+                "Missing depth patch parameters for node(s): "
+                + ", ".join(missing_depth_nodes)
+            )
 
-        frame_batch = read_obj.get_frames(working_range).astype("float32")
-        kpoint_batch = kpoints[working_range]
+        # move it to 3d...
+        kpoints_3d = np.full((nframes, nbody_parts, 4), fill_value=np.nan, dtype=np.float32)
+        kpoints_3d[..., 0] = kpoints[..., 0]
+        kpoints_3d[..., 1] = kpoints[..., 1]
+        kpoints_3d[..., 3] = kpoints[..., 2]
 
+        batches = range(0, nframes, batch_size)
 
-        for i in range(len(frame_batch)):
-            use_frame = frame_batch[i]
+        for _batch in tqdm(batches):
 
-            if replace_height_spikes_kwargs is not None:
-                use_frame = replace_height_spikes(use_frame, **replace_height_spikes_kwargs)
-            use_frame = cv2.bilateralFilter(use_frame.astype("float32"), **bilateral_kwargs)
+            working_range = range(_batch, min(_batch + batch_size, nframes))
 
-            use_frame = vid.util.fill_holes(use_frame)
+            frame_batch = read_obj.get_frames(working_range)
+            if frame_batch is None:
+                raise ValueError(f"{cam} could not read video at row {_batch}")
+            # AviReader squeezes the leading axis of a batch containing one frame.
+            if frame_batch.shape == (height, width) and len(working_range) == 1:
+                frame_batch = frame_batch[None]
+            if frame_batch.shape != (len(working_range), height, width):
+                raise ValueError(
+                    f"{cam} decoded {len(frame_batch)} of {len(working_range)} frames "
+                    f"at row {_batch}. Check the video for truncation."
+                )
+            frame_batch = frame_batch.astype("float32")
+            kpoint_batch = kpoints[working_range]
 
-            for j, _kpoint in enumerate(kpoint_batch[i]):
-                node_name = node_names[j]
+            for i in range(len(frame_batch)):
+                use_frame = frame_batch[i]
 
-                patch_radius = depth_patch_parameters[node_name]["patch_radius"]
-                percentile = depth_patch_parameters[node_name]["agg_func"]
+                if replace_height_spikes_kwargs is not None:
+                    use_frame = replace_height_spikes(use_frame, **replace_height_spikes_kwargs)
+                use_frame = cv2.bilateralFilter(use_frame.astype("float32"), **bilateral_kwargs)
 
-                # now we're in each body part...
-                # try:
-                #     x = int(np.round(_kpoint[0]))
-                #     y = int(np.round(_kpoint[1]))
-                # except ValueError:
-                #     continue
+                use_frame = vid.util.fill_holes(use_frame)
 
-                if not np.isfinite(_kpoint[0]) or not np.isfinite(_kpoint[1]): 
-                    continue
-                    
-                xi = int(np.round(_kpoint[0]))
-                yi = int(np.round(_kpoint[1]))
+                for j, _kpoint in enumerate(kpoint_batch[i]):
+                    node_name = node_names[j]
 
-                x0 = max(xi - patch_radius, 0)
-                x1 = min(xi + patch_radius + 1, width)
-                y0 = max(yi - patch_radius, 0)
-                y1 = min(yi + patch_radius + 1, height)
+                    patch_radius = depth_patch_parameters[node_name]["patch_radius"]
+                    percentile = depth_patch_parameters[node_name]["agg_func"]
 
-                patch = use_frame[y0:y1,x0:x1]
-                if patch.size == 0:
-                    continue
-                
-                patch_valid = np.logical_and(patch >= z_valid_range[0], patch <= z_valid_range[1])
-                patch = patch[patch_valid]
-                if patch.size == 0:
-                    continue
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", category=RuntimeWarning)
-                    kpoints_3d[working_range[i], j, 2] = np.nanpercentile(patch, percentile)
-        
-    read_obj.close()
-    
+                    if not np.isfinite(_kpoint[0]) or not np.isfinite(_kpoint[1]):
+                        continue
+
+                    xi = int(np.round(_kpoint[0]))
+                    yi = int(np.round(_kpoint[1]))
+
+                    x0 = max(xi - patch_radius, 0)
+                    x1 = min(xi + patch_radius + 1, width)
+                    y0 = max(yi - patch_radius, 0)
+                    y1 = min(yi + patch_radius + 1, height)
+
+                    patch = use_frame[y0:y1,x0:x1]
+                    if patch.size == 0:
+                        continue
+
+                    patch_valid = np.logical_and(patch >= z_valid_range[0], patch <= z_valid_range[1])
+                    patch = patch[patch_valid]
+                    if patch.size == 0:
+                        continue
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", category=RuntimeWarning)
+                        kpoints_3d[working_range[i], j, 2] = np.nanpercentile(patch, percentile)
+
     with open(new_metadata_file, "w") as f:
         toml.dump(new_metadata, f)
     joblib.dump(kpoints_3d, new_save_file)
     
     return None
+
+
+def _clock_rows(video_dir):
+    path = os.path.join(video_dir, "timestamps.txt")
+    if not os.path.isfile(path):
+        return None
+    with open(path, newline="") as stream:
+        records = csv.reader(stream)
+        next(records, None)
+        return sum(1 for _ in records)
+
+
+def _prediction_rows(frames, video_dir):
+    """Keep AVI row identity even for unordered SLEAP frames or missing labels."""
+    indices = [getattr(frame, "frame_idx", i) for i, frame in enumerate(frames)]
+    if any(not isinstance(i, (int, np.integer)) or i < 0 for i in indices):
+        raise ValueError("Invalid SLEAP frame index")
+    if len(set(indices)) != len(indices):
+        raise ValueError("Duplicate SLEAP frame index")
+    nrows = _clock_rows(video_dir)
+    if nrows is None:
+        nrows = len(frames)
+    if indices and max(indices) >= nrows:
+        raise ValueError("SLEAP frame index outside the available timeline")
+    return nrows, indices
+
 
 def convert_2d_to_3d(
     kpoint_root_dir,
@@ -368,10 +416,10 @@ def convert_2d_to_3d(
             sleap_file = os.path.join(kpoint_root_dir, f"{cam}.slp")
         
             sleap_dat = sio.load_file(sleap_file)
-            nframes = len(sleap_dat.labeled_frames)
+            nframes, rows = _prediction_rows(sleap_dat.labeled_frames, dirname)
             new_arr = np.full((nframes, nbody_parts, 3), fill_value=np.nan)
 
-            for i, _frame in enumerate(sleap_dat.labeled_frames):
+            for i, _frame in zip(rows, sleap_dat.labeled_frames, strict=True):
 
                 if len(_frame.instances) == 0 : 
                     continue

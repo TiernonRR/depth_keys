@@ -44,8 +44,24 @@ def create_overlay_video(session_dir, version_num,
     video_processor.process()
 
 
-def render_3d_matplotlib(merged_keys, skeleton_edges, output_path, save_name, fps=100, 
-                         burn_in=10, max_frames=None):
+def shared_limits(*tracks):
+    """Use a single physical scale for both trajectories and both depth colorbars."""
+    bounds = {}
+    for axis, key in enumerate(("xlim", "ylim", "zlim")):
+        values = np.concatenate([track[..., axis].ravel() for track in tracks])
+        values = values[np.isfinite(values)]
+        if not len(values):
+            raise ValueError("No finite 3D positions for paired rendering")
+        low, high = float(values.min()), float(values.max())
+        if axis == 2:
+            bounds["depth_range"] = (low, high)
+            low, high = -high, -low
+        bounds[key] = (low - 5, high + 5)
+    return bounds
+
+
+def render_3d_matplotlib(merged_keys, skeleton_edges, output_path, save_name, fps=100,
+                         burn_in=10, max_frames=None, *, triggers=None, title=None, limits=None):
     """Render merged 3D keypoint trajectories to an MP4.
 
     Negates the Z coordinate for plotting and derives padded axis limits from
@@ -60,6 +76,9 @@ def render_3d_matplotlib(merged_keys, skeleton_edges, output_path, save_name, fp
         fps: Frame rate of the output video.
         burn_in: First frame index to render.
         max_frames: Exclusive upper frame bound; defaults to all frames.
+        triggers: Reference frame IDs, aligned one-to-one with the poses.
+        title: Name of the trajectory to display after the trigger number.
+        limits: Shared XYZ plot bounds for comparable views.
     """
     # Calculate limits with padding
     pad = 5
@@ -79,6 +98,8 @@ def render_3d_matplotlib(merged_keys, skeleton_edges, output_path, save_name, fp
         "ylim": (y_min, y_max),
         "zlim": (z_min, z_max),
     }
+    if limits is not None:
+        renderer_kwargs.update({key: limits[key] for key in ("xlim", "ylim", "zlim")})
 
     if max_frames is None:
         max_frames = len(merged_keys)
@@ -92,6 +113,13 @@ def render_3d_matplotlib(merged_keys, skeleton_edges, output_path, save_name, fp
     # Prepare data for plotting
     plot_merged = merged_keys.copy()
     plot_merged[..., 2] = -1 * plot_merged[..., 2] 
+    if triggers is not None:
+        if len(triggers) != len(merged_keys):
+            raise ValueError("One frame_id is required for each rendered pose")
+        # Markovids indexes the XYZ array from zero and uses frame_ids only
+        # as titles. Slice the poses and labels together, even after burn-in.
+        plot_merged = plot_merged[burn_in:max_frames]
+        frame_ids = [f"ID {triggers[i]}   |   {title}" for i in frame_ids]
 
     print(f"Rendering 3D visualization to {full_output_path}...")
     

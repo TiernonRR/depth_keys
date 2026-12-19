@@ -126,3 +126,255 @@ For data that includes a cable, such as fiber photometry recordings, use
 `DEPTHKEYS_TRANSFORM` to these files. The config supplies the depth filters and
 post-processing stages. We suggest skipping `snout` in your predictions; the
 cable nodes and skeleton files omit it.
+
+### Checking timing and registration in a multiview merge
+
+With the regular configuration, node and intrinsics paths set, use a session
+directory containing `_proc` and `_bground`. The CLI uses version 1.
+Both processing commands accept `--alignment-check`. You can also set the
+policy via `DEPTHKEYS_ALIGNMENT_CHECK`.
+
+```bash
+depth-keys compute-keypoints --compute-3d --alignment-check strict SESSION
+```
+
+The **warn** default reports timing and registration concerns and keeps a
+structurally valid merge. **Strict** raises an error when a concern needs
+review and leaves the previous merged HDF5 and TOML files in place.
+**Off** skips the multiview checks. Single-camera runs have no comparison
+view. In Python pass `alignment_check="strict"` to
+`Trial.compute_3d_keypoints` or `process_directory`.
+
+Open `_proc/_kpoints_v1_3d/alignment_qc.json` for the latest checked merge
+attempt. Check `status` (`pass`, `review`, or `failed`), `published`, `issues`
+and any `error` first. A failed check can leave earlier merge files and
+freshly computed per-camera caches in that directory. An unchecked rerun
+marks a previous report as `skipped`. For legacy caches
+with uncertain row order, regenerate in a working copy with `--force`.
+
+* **Timing.** The check reads the named camera columns in
+  `_proc/timestamps.txt`. Timestamps are in seconds. It records skipped IDs,
+  different frame increments, the first affected AVI row (zero-based),
+  elapsed device-time drift, median signed system-time difference and the
+  95th percentile of absolute differences. Camera device clocks can have
+  different origins. A shared gap breaks the movement comparison. A
+  missing frame ID or system-time column requires review. A persistent
+  system discrepancy of at least five rows also triggers review even
+  when the 95th percentile stays within tolerance.
+* **Motion.** Compare five-row XY displacements over offsets from −8 through
+  +8 rows. Use a common set of tracked landmarks with camera axes aligned
+  by the rotations. The test uses image positions and scores independently
+  of the estimated depth. A positive shift means taking a later row from
+  that camera to match the reference. An offset of two or more rows
+  triggers review when the best correlation is at least 0.5 and improves
+  on zero lag by at least 0.03. A peak at a search boundary may indicate a larger shift. A null result means insufficient motion,
+  overlap or duration. A clock suggestion alone cannot establish exposure
+  time. Review both measurements before changing the pairing.
+* **Registration.** The check uses the reference and configured registration
+  nodes in the TOML, the transforms actually written by Markovids and the
+  calibrated depth backgrounds. It verifies camera identities and rigid
+  transforms. It reports 3D distance, absolute optical Z discrepancy and
+  image reprojection error against the reference before per-frame residual
+  correction. Both scores must exceed 0.65. Fewer than 30 matched points
+  or 10 shared rows requires review. A fresh fit requires three or more
+  noncollinear, simultaneous points across all three views. Supplied
+  transforms and session fits
+  use the same check. Results include points used for fitting. Validate a
+  suspect fit on held-out data or an independent target.
+* **Integrity.** Fresh conversion places SLEAP predictions at their recorded
+  frame indices and leaves unlabelled clock rows missing. Duplicate or
+  out-of-range indices and short video reads fail conversion. In checked
+  merges, missing or incompatible inputs, reversed frame IDs, an invalid
+  reference clock or an output timeline inconsistent with the inputs
+  prevent publication even in warn mode.
+
+#### Optional timing correction for one camera
+
+Camera pairing stays in original row order by default. To request a
+correction in a working copy, run
+
+```bash
+depth-keys compute-keypoints --compute-3d --correct-camera-timing SESSION
+```
+
+In Python use `correct_camera_timing=True` in the 3D call. The flag also
+works with `create-kpoint-batch` and requests a new merge even for completed
+sessions. The flag alone reuses existing per-camera results. It requires
+alignment checks. Use `--alignment-check strict` to withhold any merge
+that still has concerns. In warn mode, a declined correction leaves the
+pairing unchanged and publishes a review warning.
+
+The adjustment requires a single non-reference camera with persistent
+system-time skew and at least one other view agreeing with the reference.
+The frame IDs must advance together. The median skew proposes a constant
+whole-row offset in either direction. There is no fixed duration limit.
+At least 90% of all rows and 98%
+of rows with uninterrupted support must match within the clock tolerance.
+A second check compares five-row image displacements on the configured
+fit points, allowing for in-plane rotation before the spatial fit.
+The proposed offset needs correlation ≥0.5 and improvement ≥0.03 over zero.
+Search ±9 rows about zero. For proposals of at least nine rows in either
+direction, also search ±9 around the proposal. Both windows use the same
+points within uninterrupted acquisition segments. The peak must be
+within one row of the proposal and inside the search range. Check
+`motion_before.search_ranges_inclusive` to see exactly which lags were
+tested. Missing evidence or multiple suspects prevent correction.
+
+Pairing moves all positions, heights and scores in the affected view
+together in a temporary copy before registration and merging. No wrapping,
+interpolation or trimming takes place. A gap, edge or failed timestamp
+match makes that view unavailable for that output row. Other views, the
+input camera files, timestamps and merged `device_timestamp_ref` stay on
+the original timeline. Keep external signals such as photometry on their
+existing reference clock. This operation cannot test synchronization of
+an external signal.
+
+In every checked multiview merge, `merged_keypoints.toml` carries a
+`[time_alignment]` table with the decision, named cameras, original skew,
+suggested and applied offsets, and the reference. It also records the
+pre-fit motion check when available. Camera entries give the signed
+residual skew and missing ranges after a correction. With
+`applied_offset_rows = 4`, output row 100 uses source row 104, so that
+observation moves **earlier** by four rows. The opposite sign is recorded
+in `observation_shift_rows` and `observation_shift_ms`. The latter is
+the measured median displacement on that camera's system clock.
+`nominal_offset_ms` has the source-row sign and uses the recorded median
+frame period. `median_skew_ms` and `median_skew_after_ms` are the camera
+minus the reference before and after pairing. `max_skew_ms` limits each
+retained pair's residual discrepancy. Unchanged views have zero applied
+offset and `time_alignment.reference_shift_ms` stays zero.
+For an overlay on the shifted camera's raw
+video, reconstruct the original zero-based source indices from the TOML.
+
+```python
+import tomllib
+import numpy as np
+
+with open("merged_keypoints.toml", "rb") as stream:
+    timing = tomllib.load(stream)["time_alignment"]
+if timing["applied"]:
+    camera = timing["camera"]
+    entry = timing["cameras"][camera]
+    source = np.arange(timing["rows"]) + entry["applied_offset_rows"]
+    for start, stop in entry["withheld_output_ranges"]:
+        source[start:stop] = -1  # missing, exclude before indexing
+```
+
+#### Checking for a global spatial offset
+
+The `[registration_qc]` table reports the transform source and the signed
+camera-minus-reference XYZ offset in millimeters before per-frame correction.
+It uses all jointly visible points with scores above 0.65. Take the median
+per point over at least ten shared rows, then the componentwise median
+across supported points. At least 30 pairs are required. Read the node list,
+median scatter, change between halves when supported and median residual
+if the offset were subtracted. An offset above the 3D limit triggers review.
+Large scatter or a changing offset can indicate that a fixed translation
+would leave substantial errors. The diagnostic never modifies a transform.
+
+Markovids estimates a rotation and translation on the configured nodes when
+you omit `--transform-path` and unset `DEPTHKEYS_TRANSFORM`. It currently
+needs three views for a new fit. With either a supplied or a new transform,
+the existing merge subtracts the mean XYZ offset from all points in a
+non-reference view on frames with at least five shared points scoring
+at least 0.6 after edge weighting. That step can absorb a translation on
+supported frames. It cannot repair a rotation or a time mismatch. Check a
+fresh fit on independent points or time blocks if the stored fit looks stale.
+
+The following defaults are starting points for this rig. Adjust them in
+the registration TOML for a different frame period, image scale or noise
+level. Each limit must be positive and finite.
+
+```toml
+[alignment_checks]
+max_skew_ms = 6.0
+max_median_reprojection_px = 8.0
+max_median_3d_mm = 10.0
+```
+
+### Acquisition triggers and photometry
+
+With multiview checks enabled, join downstream data to the **reference
+camera's original trigger numbers** in `merged_keypoints.h5` → `frame_id`
+(int64, one per output row). The values include the original starting
+number and gaps. Neither the AVI row nor `frame_index` is the trigger.
+`device_timestamp_ref` remains on the original reference clock.
+
+The `source_row` and `source_frame_id` datasets have shape (camera, row)
+in the order of their `cameras` attribute and `time_alignment.source_cameras`
+in the TOML. They identify the AVI row and trigger selected for each view.
+A withheld row is −1 in both. An unavailable trigger column also gives −1
+for that view's trigger. If the reference column is missing, warning mode
+omits `frame_id` and sets `time_alignment.frame_id_preserved = false`.
+Strict mode rejects incomplete trigger metadata.
+
+A timing correction may pair **different** trigger numbers. Inspect
+`time_alignment.cameras.<camera>.different_trigger_rows`. If all views
+must use identical triggers, omit `--correct-camera-timing` and check this
+count is zero for each view with complete IDs. The flag is opt-in.
+
+When a signal is already aligned to the reference trigger, join it
+by recording and `frame_id`. Never apply the camera shift again. A
+non-reference observation at a different trigger may matter for sharp
+events. Check the per-view source IDs when that distinction matters.
+
+### Opt-in conservative cable trajectory
+
+This option is for the three-camera, 100 Hz, 640 × 480 Helios v1 cable
+configuration. It needs undistorted, background-subtracted gray FFV1 video
+in millimeters, the quarter-mm backgrounds, timestamps including trigger
+numbers and the corresponding 13-node cable predictions. In an existing
+depth-keys environment install the extra with `python -m pip install -e '.[cable]'`.
+On a **working copy** of a full session, set `SESSION` to the session folder
+and `DEPTHKEYS_INTRINSICS` to its camera intrinsics file. From the repo root run
+
+```bash
+cfg=example_configs/default_cable
+env -u DEPTHKEYS_TRANSFORM depth-keys compute-keypoints "$SESSION" \
+  --compute-3d --conservative-cable --render --alignment-check warn \
+  --config-path "$cfg/config_cable.toml" --node-path "$cfg/nodes.toml" \
+  --skeleton-path "$cfg/skeleton.json" --intrinsics-path "$DEPTHKEYS_INTRINSICS"
+```
+
+This fits the rigid transforms once and reuses them for both trajectories.
+For a validated camera-to-reference rigid fit, pass its TOML explicitly
+with `--transform-path`. Averaged non-rigid matrices cannot be used for the
+conservative reconstruction. Check `alignment_qc.json`, including `published`
+and `issues`, before using the results. The command replaces the merge on
+success and reuses existing v1 camera caches. If those came from different
+settings or their origin is uncertain, regenerate from matching v1 SLP files
+with `--force` on a working copy.
+
+* Add `--correct-camera-timing` only for a confirmed mismatch. The same
+  pairing applies to the camera observations and the depth pixels used for
+  recovery. The two output trajectories share the original `frame_id` vector.
+* Both inputs to the comparison have the same timing and spatial registration.
+  Original means the standard cable preset under those choices.
+* Omit `--render` to compute only. To render an existing dual merge, keep
+  `--render --conservative-cable` and omit `--compute-3d` and timing correction.
+  In `_proc/renders`, the standard 3D movie is `matplotlib_render.mp4` and
+  its companion is `matplotlib_render_conservative.mp4`. Corresponding overlays
+  are `keypoints_overlay_v1.mp4` and `keypoints_overlay_v1_conservative.mp4`.
+  Paired 3D movies use the first 10,000 rows by default. Overlays use the
+  full reference video. Both pairs use matched limits, labels and triggers.
+* Read `merged_keypoints_conservative` in `_proc/_kpoints_v1_3d/merged_keypoints.h5`
+  for the new XYZ values in mm. `merged_keypoints_smooth` remains the
+  original result. Confidence and raw fields retain their original meanings.
+  A reader that selects only `merged_keypoints_smooth` still sees the preset.
+
+The `guard_tapered` recipe uses a five-frame, local quadratic recovery for
+suspect returns and edits only measurements more than 15 mm above a supported
+surface within 15 mm of the viewing ray. A temporal pilot expands suspect
+flags by two rows within continuous intervals. The final temporal fit uses
+0.001 times the ordinary weight for upward discrepancies over 6 mm. The two
+bone passes retain the usual initial scores. The correction fades over 30
+rows toward the camera-repaired fit near holes and acquisition boundaries.
+The ten fitted landmarks are torso and ears. Tail trajectories remain
+identical to the original merge.
+
+See the `conservative_cable` metadata table for counts and settings. The
+`cable_suspect`, `cable_pilot_excess_mm`, `cable_downweighted` and
+`cable_taper` arrays have (row, fitted node) shape. `cable_repaired_height_mm`
+has (camera, row, fitted node) shape with NaN outside camera edits. Use the
+`nodes` and `cameras` attributes for order. An individual output point can
+change through neighboring frames or connected bones.
