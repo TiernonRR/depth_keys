@@ -1054,6 +1054,7 @@ def test_trigger_only_glitch_keeps_real_trigger_and_unchanged_reference_rows(tmp
 
 @pytest.mark.parametrize("include_repeat", [False, True])
 def test_relaxed_missing_trigger_columns_do_not_invent_ids(tmp_path, include_repeat):
+    from depth_keys.proc import check_directory
     from depth_keys.visualization.utils import reference_labels
 
     f = fixture(tmp_path, offset=-0.04, delay=4, n=360)
@@ -1068,6 +1069,11 @@ def test_relaxed_missing_trigger_columns_do_not_invent_ids(tmp_path, include_rep
     f.options.update(correct_camera_timing=True, frame_id_qc="relaxed")
     timing = call(f, "strict")["time_alignment"]
     assert not timing["frame_id_preserved"] and timing["frame_id_qc"]["status"] == "missing"
+    for video in f.videos:
+        Path(video).touch()
+    assert check_directory(
+        f.root / "_proc", alignment_check="strict", frame_id_qc="relaxed", correct_camera_timing=True,
+    )["3d"]
     assert timing["cameras"][CAMS[0]]["applied_offset_rows"] == 4
     with h5py.File(f.folder / "merged_keypoints.h5") as h:
         assert "frame_id" not in h and h["frame_id_affected"][:].all()
@@ -1101,6 +1107,117 @@ def test_relaxed_trigger_qc_cannot_hide_alignment_failures(tmp_path, problem):
     assert not json.loads((f.folder / qc.REPORT).read_text())["published"]
 
 
+def _batch_session(tmp_path, **kwargs):
+    f = fixture(tmp_path / "test session", **kwargs)
+    two = f.root / "_proc/_kpoints_v1_2d"
+    two.mkdir()
+    for video in f.videos:
+        Path(video).touch()
+        (two / (Path(video).stem + ".slp")).touch()
+    return f
+
+
+def test_cable_batch_resumes_only_missing_stages(tmp_path, monkeypatch):
+    from depth_keys.post_processing import cable
+
+    def paired_fit(register, config, source, stage, *args, **kwargs):
+        with h5py.File(stage / "merged_keypoints.h5", "r+") as h:
+            h[cable.OUTPUT] = h["merged_keypoints_smooth"][:]
+            h[cable.OUTPUT].attrs["recipe"] = "guard_tapered"
+        return {"recipe": "guard_tapered", "output_dataset": cable.OUTPUT}
+
+    # Exercise the real QC writer and batch scanner, without fitting a cable to fake movies.
+    monkeypatch.setattr(cable, "validate", lambda *a, **kw: None)
+    monkeypatch.setattr(cable, "add_trajectory", paired_fit)
+    f = _batch_session(tmp_path, offset=-0.04, delay=4, n=360)
+    f.options.update(correct_camera_timing=True, frame_id_qc="relaxed")
+    renders = f.root / "_proc/renders"
+    renders.mkdir()
+    movies = [renders / f"{name}{suffix}.mp4"
+              for name in ("keypoints_overlay_v1", "matplotlib_render")
+              for suffix in ("", "_conservative")]
+    for movie in movies:
+        movie.write_bytes(b"existing")
+
+    def batch(*extra):
+        result = CliRunner().invoke(cli, [
+            "create-kpoint-batch", "--chk_dir", str(tmp_path), "--alignment-check", "strict",
+            "--correct-camera-timing", "--frame-id-qc", "relaxed", "--conservative-cable",
+            "--compute-3d", "--render", "--account", "lab", *extra,
+        ])
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    # An original-only merge needs one upgrade even when old movies exist.
+    call(f, "strict")
+    assert "--compute-3d" in batch()
+    f.options["conservative_cable"] = True
+    assert call(f, "strict")["time_alignment"]["status"] == "applied"
+    assert batch() == ""
+    forced = batch("--force")
+    for flag in ("--compute-3d", "--correct-camera-timing", "--frame-id-qc relaxed",
+                 "--alignment-check strict", "--conservative-cable", "--render", "--force"):
+        assert flag in forced
+    assert "--compute-2d" not in forced
+    movies[-1].write_bytes(b"")
+    render = batch()
+    assert "--render" in render and "--compute-3d" not in render
+    movies[-1].write_bytes(b"existing")
+    for movie in movies:
+        movie.unlink()
+        render = batch()
+        assert "--render" in render and "--conservative-cable" in render
+        for flag in ("--compute-3d", "--correct-camera-timing", "--frame-id-qc", "--alignment-check"):
+            assert flag not in render
+        movie.write_bytes(b"existing")
+    assert batch() == ""
+    with h5py.File(f.folder / "merged_keypoints.h5", "r+") as h:
+        del h[cable.OUTPUT]
+    assert "--compute-3d" in batch()
+
+
+def test_batch_warn_accepts_published_review_but_strict_retries(tmp_path):
+    f = _batch_session(tmp_path, offset=-0.04)
+    f.options.update(correct_camera_timing=True)
+    with pytest.warns(UserWarning, match="No camera timing correction applied"):
+        assert call(f)["status"] == "review"
+    args = ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d",
+            "--correct-camera-timing", "--alignment-check"]
+    warn = CliRunner().invoke(cli, [*args, "warn"])
+    strict = CliRunner().invoke(cli, [*args, "strict"])
+    assert warn.exit_code == 0 and not warn.output
+    assert strict.exit_code == 0 and "--compute-3d" in strict.output
+
+
+@pytest.mark.parametrize("damage", ["failed", "missing_toml", "bad_json", "bad_h5", "missing_id", "wrong_mode"])
+def test_batch_retries_incomplete_checked_merge(tmp_path, damage):
+    f = _batch_session(tmp_path)
+    f.options.update(correct_camera_timing=True)
+    report = call(f, "strict")
+    path = f.folder / qc.REPORT
+    if damage == "bad_h5":
+        (f.folder / "merged_keypoints.h5").write_bytes(b"truncated")
+    elif damage == "missing_toml":
+        (f.folder / "merged_keypoints.toml").unlink()
+    elif damage == "bad_json":
+        path.write_text("{")
+    elif damage in ("missing_id", "wrong_mode"):
+        with h5py.File(f.folder / "merged_keypoints.h5", "r+") as h:
+            if damage == "missing_id":
+                del h["frame_id"]
+            else:
+                h["frame_id_affected"].attrs["mode"] = "relaxed"
+    else:
+        report.update(status=damage, published=False)
+        path.write_text(json.dumps(report))
+    batch = CliRunner().invoke(cli, [
+        "create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d",
+        "--correct-camera-timing", "--alignment-check", "strict",
+    ])
+    assert batch.exit_code == 0 and "--compute-3d" in batch.output
+    assert "--correct-camera-timing" in batch.output and "--force" not in batch.output
+
+
 def test_frame_id_choice_reaches_cli_and_batch(tmp_path, monkeypatch):
     nodes = tmp_path / "nodes.toml"
     nodes.write_text('nodes=["hip"]\n')
@@ -1116,22 +1233,23 @@ def test_frame_id_choice_reaches_cli_and_batch(tmp_path, monkeypatch):
     assert calls.pop()["frame_id_qc"] == "strict"
     assert runner.invoke(cli, [*base, *option, "--compute-3d"]).exit_code == 0
     assert calls.pop()["frame_id_qc"] == "relaxed"
-    proc = tmp_path / "sample/_proc"
-    proc.mkdir(parents=True)
-    (proc / "cam.avi").touch()
-    monkeypatch.setattr(
-        "depth_keys.proc.check_directory", lambda *a, **kw: {"2d": True, "3d": True, "render": True}
-    )
-    batch = runner.invoke(cli, ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d", *option])
+    session = _batch_session(tmp_path)
+    call(session)
+    args = ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d", *option]
+    batch = runner.invoke(cli, args)
     assert batch.exit_code == 0 and "--frame-id-qc relaxed" in batch.output
     assert "--compute-2d" not in batch.output and "--force" not in batch.output
+    session.options.update(frame_id_qc="relaxed")
+    call(session)
+    again = runner.invoke(cli, args)
+    assert again.exit_code == 0 and not again.output
     f = fixture(tmp_path)
     f.options["frame_id_qc"] = "relaxed"
     with pytest.raises(ValueError, match="frame_id_qc"):
         call(f, "off")
 
 
-def test_timing_request_is_forwarded_even_for_existing_merge(tmp_path, monkeypatch):
+def test_timing_request_upgrades_an_unchecked_merge_only_once(tmp_path, monkeypatch):
     nodes = tmp_path / "nodes.toml"
     nodes.write_text('nodes=["hip"]\n')
     calls = []
@@ -1143,17 +1261,16 @@ def test_timing_request_is_forwarded_even_for_existing_merge(tmp_path, monkeypat
     assert runner.invoke(cli, [*args, "--compute-3d", "--alignment-check", "off"]).exit_code == 2
     result = runner.invoke(cli, [*args, "--compute-3d"])
     assert result.exit_code == 0 and calls[0]["correct_camera_timing"]
-    proc = tmp_path / "sample/_proc"
-    proc.mkdir(parents=True)
-    (proc / "cam.avi").touch()
-    monkeypatch.setattr(
-        "depth_keys.proc.check_directory", lambda *a, **kw: {"2d": True, "3d": True, "render": True}
-    )
-    batch = runner.invoke(
-        cli, ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d", flag]
-    )
+    session = _batch_session(tmp_path)
+    call(session)
+    args = ["create-kpoint-batch", "--chk_dir", str(tmp_path), "--compute-3d", flag]
+    batch = runner.invoke(cli, args)
     assert batch.exit_code == 0 and flag in batch.output
     assert "--compute-2d" not in batch.output and "--force" not in batch.output
+    session.options.update(correct_camera_timing=True)
+    assert call(session)["time_alignment"]["status"] == "within_tolerance"
+    again = runner.invoke(cli, args)
+    assert again.exit_code == 0 and not again.output
     f = fixture(tmp_path)
     f.options["correct_camera_timing"] = True
     with pytest.raises(ValueError, match="correct_camera_timing"):

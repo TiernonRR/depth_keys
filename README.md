@@ -198,12 +198,27 @@ correction in a working copy, run
 depth-keys compute-keypoints --compute-3d --correct-camera-timing SESSION
 ```
 
-In Python use `correct_camera_timing=True` in the 3D call. The flag also
-works with `create-kpoint-batch` and requests a new merge even for completed
-sessions. The flag alone reuses existing per-camera results. It requires
-alignment checks. Use `--alignment-check strict` to withhold any merge
-that still has concerns. In warn mode, a declined correction leaves the
+In Python use `correct_camera_timing=True` in the 3D call. Direct
+`compute-keypoints --compute-3d` runs the merge even on completed sessions
+and reuses existing per-camera results unless forced. Camera timing
+correction requires alignment checks. Use `--alignment-check strict` to
+withhold merges that still have concerns. In warn mode, a declined correction leaves the
 pairing unchanged and publishes a review warning.
+
+When resuming with `create-kpoint-batch --compute-3d`, keep the same processing
+flags. The batch generator checks the merged TOML, `alignment_qc.json` and
+HDF5 headers for `--correct-camera-timing`, `--frame-id-qc relaxed` and
+`--conservative-cable`. A successful timing check within tolerance counts
+as complete. A legacy merge missing a requested result, an incompatible
+trigger policy or a failed check still schedules a merge. Strict alignment
+requires a pass. The batch generator checks for four nonempty MP4 files
+with `--render --conservative-cable`. If only movies are missing it schedules
+the paired rendering stage alone. With complete results it prints no job.
+
+Use `--force` to rebuild the selected stages even when they are complete.
+The scan does not detect changes to calibration, processing parameters or
+source files, and does not decode movies or verify checksums. To repeat a
+merge using existing camera caches, run `compute-keypoints` directly.
 
 The adjustment requires a single non-reference camera with persistent
 system-time skew and at least one other view agreeing with the reference.

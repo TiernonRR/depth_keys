@@ -1,6 +1,9 @@
-from glob import glob
-import os
+import json
 import logging
+import os
+import tomllib
+from glob import glob
+from pathlib import Path
 
 # DEFINE DEFAULTS HERE
 DEFAULT_OUTPUT_DIRS = {
@@ -9,10 +12,85 @@ DEFAULT_OUTPUT_DIRS = {
     "renders": "renders"
 }
 
+
+def _requested_merge_exists(
+    folder, alignment_check, frame_id_qc, correct_camera_timing, conservative_cable
+):
+    """Check the published merge using small sidecars and HDF5 headers only."""
+    import h5py
+
+    try:
+        with (folder / "merged_keypoints.toml").open("rb") as stream:
+            meta = tomllib.load(stream)
+        with h5py.File(folder / "merged_keypoints.h5", "r") as h:
+            shape = h["merged_keypoints_smooth"].shape
+            if len(shape) != 3 or not all(shape) or shape[2] != 3:
+                return False
+            if conservative_cable and h["merged_keypoints_conservative"].shape != shape:
+                return False
+            if alignment_check is None:  # Render only. Accept trigger or relaxed row labels.
+                if "frame_id" in h:
+                    return h["frame_id"].shape == shape[:1]
+                return h["frame_id_affected"].shape == h["reference_row"].shape == shape[:1]
+
+            with (folder / "alignment_qc.json").open(encoding="utf-8") as stream:
+                report = json.load(stream)
+            if report["published"] is not True or report["status"] not in ("pass", "review"):
+                return False
+            if alignment_check == "strict" and (report["status"] != "pass" or report["issues"]):
+                return False
+            if meta["registration_qc"]["status"] != report["status"]:
+                return False
+            timing = meta["time_alignment"]
+            if report["time_alignment"] != timing or report["rows"] != shape[0]:
+                return False
+            if timing["rows"] != shape[0]:
+                return False
+            # A checked session within tolerance is complete even without an applied shift.
+            if correct_camera_timing and (
+                timing["requested"] is not True
+                or timing["status"] not in ("within_tolerance", "applied", "declined")
+            ):
+                return False
+            ids = timing["frame_id_qc"]
+            saved_mode = h["frame_id_affected"].attrs["mode"]
+            if not (ids["mode"] == report["frame_id_qc"] == saved_mode == frame_id_qc):
+                return False
+            if h["merged_keypoints_raw"].shape != shape:
+                return False
+            labels = ("device_timestamp_ref", "reference_row", "frame_id_affected", "host_clock_affected")
+            for name in labels:
+                if h[name].shape != shape[:1]:
+                    return False
+            # The reference may still have triggers even if a different camera lacked them.
+            if timing["frame_id_preserved"]:
+                if h["frame_id"].shape != shape[:1]:
+                    return False
+            elif frame_id_qc != "relaxed" or ids["status"] != "missing" or "frame_id" in h:
+                return False
+            if conservative_cable:
+                cable = meta["conservative_cable"]
+                recipe = h["merged_keypoints_conservative"].attrs["recipe"]
+                return (
+                    cable["output_dataset"] == "merged_keypoints_conservative"
+                    and recipe == cable["recipe"] == "guard_tapered"
+                    and report["conservative_cable"] == cable
+                )
+            return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # Old, incomplete or unreadable products cannot prove the requested work ran.
+        return False
+
+
 def check_directory(
         source_directory,
         version_num: str = 1,
         output_dirs: dict = {},
+        *,
+        alignment_check="warn",
+        frame_id_qc="strict",
+        correct_camera_timing=False,
+        conservative_cable=False,
 ):
     """Check whether the expected 2D, 3D, and render artifacts exist.
 
@@ -20,6 +98,10 @@ def check_directory(
         source_directory: Directory containing camera AVI files and outputs.
         version_num: Version embedded in keypoint and overlay filenames.
         output_dirs: Optional overrides for keypoint directory names.
+        alignment_check: Requested merge policy, or None for render-only checks.
+        frame_id_qc: Trigger policy for a checked merge.
+        correct_camera_timing: Require a recorded timing correction request.
+        conservative_cable: Require both trajectories and both pairs of movies.
 
     Returns:
         Mapping with Boolean ``2d``, ``3d``, and ``render`` completion flags.
@@ -49,10 +131,22 @@ def check_directory(
     exists_3d_output.append(os.path.exists(os.path.join(keypoints3d_output_path, "merged_keypoints.h5")))
     
     iscomplete["3d"] = all(exists_3d_output)
+    if iscomplete["3d"] and (correct_camera_timing or frame_id_qc == "relaxed" or conservative_cable):
+        iscomplete["3d"] = _requested_merge_exists(
+            Path(keypoints3d_output_path), alignment_check, frame_id_qc,
+            correct_camera_timing, conservative_cable,
+        )
 
     renders_files = [f"keypoints_overlay_v{version_num}.mp4", "matplotlib_render.mp4"]
-    exists_renders_output = [os.path.exists(os.path.join(renders_output_path, _file)) for _file in renders_files]
-    iscomplete["render"] = all(exists_renders_output)    
+    if conservative_cable:
+        renders_files += [
+            f"keypoints_overlay_v{version_num}_conservative.mp4",
+            "matplotlib_render_conservative.mp4",
+        ]
+    paths = [Path(renders_output_path) / name for name in renders_files]
+    iscomplete["render"] = all(
+        p.is_file() and (not conservative_cable or p.stat().st_size > 0) for p in paths
+    )
     return iscomplete
 
 

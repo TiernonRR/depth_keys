@@ -245,12 +245,16 @@ def create_kpoint_batch(chk_dir,
         if len(avis) == 0:
             continue
         
-        iscomplete = check_directory(subdir, version_num=VERSION_NUM) # check what artefacts have been generated
+        iscomplete = check_directory(
+            subdir, version_num=VERSION_NUM,
+            alignment_check=alignment_check if compute_3d else None,
+            frame_id_qc=frame_id_qc, correct_camera_timing=correct_camera_timing,
+            conservative_cable=conservative_cable,
+        )
 
         needs_2d = compute_2d and (force or not iscomplete["2d"])
-        needs_3d = compute_3d and (force or frame_id_qc == "relaxed" or correct_camera_timing
-                                   or conservative_cable or not iscomplete["3d"] or needs_2d)
-        needs_render = render and (force or conservative_cable or not iscomplete["render"] or needs_3d)
+        needs_3d = compute_3d and (force or not iscomplete["3d"] or needs_2d)
+        needs_render = render and (force or not iscomplete["render"] or needs_3d)
 
         if not any((needs_2d, needs_3d, needs_render)):
             continue

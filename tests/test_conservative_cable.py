@@ -18,7 +18,7 @@ CONFIG = Path(__file__).resolve().parents[1] / "example_configs/default_cable"
 CAMS = ("side", "middle", "top")
 
 
-def test_flags_and_batch_on_completed_sessions(tmp_path, monkeypatch):
+def test_flags_and_batch_with_missing_paired_renders(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr("depth_keys.proc.process_directory", lambda **kw: calls.append(kw))
     runner = CliRunner()
@@ -41,9 +41,18 @@ def test_flags_and_batch_on_completed_sessions(tmp_path, monkeypatch):
     proc = tmp_path / "test session" / "_proc"
     proc.mkdir(parents=True)
     (proc / "ref.avi").touch()
-    monkeypatch.setattr(
-        "depth_keys.proc.check_directory", lambda *a, **kw: {"2d": True, "3d": True, "render": True}
-    )
+    two = proc / "_kpoints_v1_2d"
+    two.mkdir()
+    (two / "ref.slp").touch()
+    three = proc / "_kpoints_v1_3d"
+    three.mkdir()
+    (three / "ref.pkl.gz").touch()
+    (three / "merged_keypoints.toml").write_text('reference_camera="ref"\n')
+    with h5py.File(three / "merged_keypoints.h5", "w") as h:
+        h["merged_keypoints_smooth"] = np.zeros((10, 1, 3))
+        h["merged_keypoints_conservative"] = np.zeros((10, 1, 3))
+        h["frame_id"] = np.arange(10)
+    # The dual merge supports render-only, but has no record of checked registration.
     for args in (["--render"], ["--compute-3d", "--render"]):
         batch = runner.invoke(cli, ["create-kpoint-batch", "--chk_dir", str(tmp_path), flag, *args])
         assert batch.exit_code == 0, batch.output
