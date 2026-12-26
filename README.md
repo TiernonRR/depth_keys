@@ -436,11 +436,18 @@ Strict trigger QC still rejects either kind of duplicate.
 When the next fresh image is on time, the remaining cameras support the
 affected row. If the device stays one slot behind, `--correct-camera-timing`
 is required. Fresh observations can then move to their measured clock slots
-once, in order. This requires continuous source and device timing and an
-independent, on-time view agreeing within `max_skew_ms`. A missing slot
+once, in order. Each move requires an independent, on-time view agreeing
+within `max_skew_ms`. A missing slot
 remains at catch-up or at the end. The reference image can change or be
 absent while its output row, trigger label and clock stay fixed. Motion
 checks use all shared pairs in these recordings, with the usual thresholds.
+
+If the shared clock skips one frame during a one-frame delay, the merge
+withholds the image that would cross the gap. The delayed camera's device
+and host clocks must match the two-period step, its source index and
+trigger must both advance by two, and normal delayed steps must bracket
+the gap. The event records the excluded AVI rows in `gap_source_rows` and
+the unavailable clock slots in `gap_missing_slots`, before any camera offset.
 
 * The merged TOML and QC report record `time_alignment.repeated_frames`.
   Each event gives the camera, repeated AVI row, previous row, missing

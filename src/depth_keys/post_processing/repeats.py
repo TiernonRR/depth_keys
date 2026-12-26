@@ -96,12 +96,19 @@ def verify(name, video, indices, ids, device, host, t, tolerance_ms, *, correct)
     late = lag == -1
     window = late[:-1] | late[1:]
     threshold = min(tolerance_ms / 1000, period / 4)
-    # Reject a second lost slot, unrelated device steps and any attempt to
-    # project a repeated observation across a real recording break.
+    # A delayed image just after a shared two-period step belongs to the
+    # missing clock slot. Require ordinary delayed steps on both sides.
+    regular = (abs(dt - period) <= threshold) & (change == 0)
+    gap = np.zeros_like(window)
+    if ids is not None:
+        gap[1:-1] = regular[:-2] & regular[2:]
+        gap &= late[:-1] & late[1:] & (abs(dt - 2 * period) <= threshold)
+        gap &= (abs(device_dt - dt) <= threshold) & (abs(np.diff(host) - dt) <= threshold)
+        gap &= (np.diff(indices) == 2) & (np.diff(ids) == 2)
     problems = {
         "camera is neither on time nor one frame behind": (lag[1:] != 0) & ~late[1:],
         "clock step disagrees with frame repetition": (change < 0) != repeated[1:],
-        "irregular reference interval during delay": window & (abs(dt - period) > threshold),
+        "irregular reference interval during delay": window & (abs(dt - period) > threshold) & ~gap,
         "clock difference is not a whole frame": abs(difference - change * period) > threshold,
     }
     bad = np.flatnonzero(np.logical_or.reduce(list(problems.values())))
@@ -118,8 +125,7 @@ def verify(name, video, indices, ids, device, host, t, tolerance_ms, *, correct)
     if np.any(late & ~repeated) and not correct:
         raise ValueError("Reassigning observations after a repeat requires --correct-camera-timing")
 
-    # Each event excludes exactly one physical image. If the device only
-    # catches up later, use each following fresh image once, in acquisition order.
+    # Shift fresh observations into the preceding slot without crossing a gap.
     source = np.arange(n, dtype=np.int64)
     events = []
     ends = np.flatnonzero(late & ~np.r_[late[1:], False])
@@ -131,12 +137,13 @@ def verify(name, video, indices, ids, device, host, t, tolerance_ms, *, correct)
         if start < end:
             # Measure drift relative to the last intact observation in the run.
             # A restart of the host clock is not an acceptable explanation.
-            if np.any(np.diff(indices[start : end + 1]) != 1):
+            steps = 1 + gap[start:end]
+            if np.any(np.diff(indices[start : end + 1]) != steps):
                 raise ValueError(f"{name} delayed sequence contains a source index gap")
             expected = t[start:end] - t[start - 1]
             intervals = device[start + 1 : end + 1] - device[start - 1]
-            error = max(error, np.max(abs(intervals - expected)))
-            if ids is not None and np.any(np.diff(ids[start : end + 1]) != 1):
+            error = max(error, np.max(abs(intervals - expected)[~gap[start:end]]))
+            if ids is not None and np.any(np.diff(ids[start : end + 1]) != steps):
                 raise ValueError(f"{name} delayed frames have conflicting trigger steps")
         event = dict(
             camera=name,
@@ -148,6 +155,11 @@ def verify(name, video, indices, ids, device, host, t, tolerance_ms, *, correct)
         )
         if ids is not None:
             event["frame_id"] = int(ids[start])
+        missing = start + np.flatnonzero(gap[start:end])
+        if len(missing):
+            source[missing] = -1
+            event["gap_source_rows"] = (missing + 1).tolist()
+            event["gap_missing_slots"] = missing.tolist()
         events.append(event)
     if 1000 * error > tolerance_ms:
         raise ValueError(f"{name} elapsed device time diverges outside the verified repeats")

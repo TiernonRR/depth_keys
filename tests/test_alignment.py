@@ -1450,6 +1450,53 @@ def test_verified_repeats_remove_only_the_duplicate_and_keep_timeline(tmp_path, 
     assert [p.read_bytes() for p in paths] == before
 
 
+@pytest.mark.parametrize("fault", [
+    None, "frame_id", "frame_index", "system_timestamp", "device_timestamp", "long",
+])
+def test_shared_gap_during_a_delay_withholds_only_the_unmatched_image(tmp_path, fault):
+    f = fixture(tmp_path)
+    _repeat(f, REF, 70, 130)
+    f.options.update(frame_id_qc="relaxed", correct_camera_timing=True)
+    clock = tmp_path / "_proc/timestamps.txt"
+    with clock.open(newline="") as stream:
+        header, *rows = csv.reader(stream)
+    # At row 100 all cameras skip a trigger while REF remains one frame late.
+    skip = 2 if fault == "long" else 1
+    f.t[100:] += skip * .01
+    for row in rows[100:]:
+        row[0] = float(row[0]) + skip * .01
+        for camera in CAMS:
+            for field in ("frame_id", "frame_index", "device_timestamp", "system_timestamp"):
+                if camera == REF and field == fault:
+                    continue
+                col = header.index(str((camera, field)))
+                if field.startswith("frame_"):
+                    row[col] = int(row[col]) + skip
+                else:
+                    row[col] = float(row[col]) + skip * .01
+    with clock.open("w", newline="") as stream:
+        csv.writer(stream).writerows([header, *rows])
+    if fault:
+        with pytest.raises(ValueError, match="irregular reference interval during delay"):
+            call(f)
+        return
+
+    report = call(f, "strict")
+    timing = report["time_alignment"]
+    assert timing == merge_metadata(f)["time_alignment"]
+    event, = timing["repeated_frames"]["events"]
+    assert event["gap_source_rows"] == [100] and event["gap_missing_slots"] == [99]
+    assert timing["repeated_frames"]["reassigned_observations"] == 59
+    with h5py.File(f.folder / "merged_keypoints.h5") as h:
+        ref = list(h["source_row"].attrs["cameras"]).index(REF)
+        expected = np.arange(len(f.t))
+        expected[70:130] += 1
+        expected[[99, 130]] = -1
+        np.testing.assert_array_equal(h["source_row"][ref], expected)
+        np.testing.assert_array_equal(h["device_timestamp_ref"][:], f.t)
+        np.testing.assert_array_equal(np.flatnonzero(h["aligned_camera_count"][:] < 3), [99, 130])
+
+
 def test_repeats_do_not_require_retiming_to_mask_a_single_copy(tmp_path):
     f = fixture(tmp_path)
     _repeat(f, REF, 72)
