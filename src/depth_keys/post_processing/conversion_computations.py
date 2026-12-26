@@ -180,6 +180,7 @@ def get_3d_kpoints(
     bilateral_kwargs={"d":5, "sigmaColor": 15, "sigmaSpace":3},
     replace_height_spikes_kwargs=None,
     force=False,
+    frame_id_qc="strict",
 ):
     """Attach video depth values to 2D keypoints and save camera artifacts.
 
@@ -199,10 +200,10 @@ def get_3d_kpoints(
         bilateral_kwargs: Arguments for OpenCV's bilateral filter.
         replace_height_spikes_kwargs: Optional arguments for spike filtering.
         force: Whether to regenerate existing per-camera 3D output.
+        frame_id_qc: Relaxed mode allows one trailing clock row without an image.
 
     Returns:
-        ``None`` after writing files, or when output exists without ``force``
-        or 2D data is empty.
+        Number of trailing clock rows to omit in relaxed mode, otherwise ``None``.
 
     Raises:
         KeyError: If a node lacks required depth patch settings.
@@ -219,15 +220,25 @@ def get_3d_kpoints(
     new_save_dir = os.path.join(avi_dir, save_dir)
         
     new_save_file = os.path.join(new_save_dir, f"{cam}.pkl.gz")
-    if os.path.exists(new_save_file) and not force:
+    cached = os.path.exists(new_save_file) and not force
+    if cached:
         warnings.warn(f"3D keypoints already computed for {avi_file}, skipping...")
-        return None 
+        if frame_id_qc != "relaxed":
+            return None
     new_metadata_file = os.path.join(new_save_dir, f"{cam}.toml")
     
     os.makedirs(new_save_dir, exist_ok=True)
 
     with closing(vid.io.AutoReader(avi_file, **reader_kwargs)) as read_obj:
         nframes = read_obj.nframes
+        expected = _clock_rows(avi_dir)
+        trim = 0
+        if frame_id_qc == "relaxed" and expected is not None:
+            trim = expected - nframes
+            if trim not in (0, 1):
+                raise ValueError(f"{cam} has {nframes} video frames and {expected} timestamp rows")
+        if cached:
+            return trim
         width, height = read_obj.frame_size
 
         kpoint_file = os.path.join(avi_dir, kpoint_2d_save_dir, f"{cam}.pkl.gz")
@@ -245,14 +256,16 @@ def get_3d_kpoints(
 
         kpoints = joblib.load(kpoint_file)
 
-        expected = _clock_rows(avi_dir)
         if expected is not None and metadata.get("camera", cam) != cam:
             raise ValueError(f"{cam} and the prediction camera do not agree")
         if kpoints.shape[0] == 0 and expected is None:
             print(f"2D Keypoints for {avi_file} empty...")
             return None
 
-        if expected is not None and (len(kpoints) != expected or nframes != expected):
+        # Fresh 2D arrays are clock-sized. Leave the on-disk cache intact.
+        if trim and len(kpoints) == expected:
+            kpoints = kpoints[:nframes]
+        if expected is not None and (len(kpoints) != nframes or nframes != expected - trim):
             raise ValueError(
                 f"{cam} has {len(kpoints)} prediction rows, {nframes} video frames "
                 f"and {expected} timestamp rows. Check the matching video and clock."
@@ -343,8 +356,8 @@ def get_3d_kpoints(
     with open(new_metadata_file, "w") as f:
         toml.dump(new_metadata, f)
     joblib.dump(kpoints_3d, new_save_file)
-    
-    return None
+
+    return trim if frame_id_qc == "relaxed" else None
 
 
 def _clock_rows(video_dir):
@@ -380,6 +393,7 @@ def convert_2d_to_3d(
     config_path,
     conda_env_name=None,
     force=False,
+    frame_id_qc="strict",
 ):
     """Convert SLEAP predictions to per-camera 3D keypoint files.
 
@@ -395,6 +409,7 @@ def convert_2d_to_3d(
         config_path: TOML file with depth patch and filtering settings.
         conda_env_name: Optional environment activated by the video reader.
         force: Whether to regenerate cached 2D arrays and per-camera 3D files.
+        frame_id_qc: Trigger policy used for the checked multiview merge.
 
     Returns:
         One result per video from the parallel ``get_3d_kpoints`` calls.
@@ -469,6 +484,7 @@ def convert_2d_to_3d(
                 save_dir = f"_kpoints_v{version_num}_3d",
                 kpoint_2d_save_dir = f"_kpoints_v{version_num}_2d",
                 force=force,
+                frame_id_qc=frame_id_qc,
             )
             
         )

@@ -56,7 +56,7 @@ def kpoint_params(func):
                   help="Check timing and registration of 3D camera views. Strict mode withholds suspect merges.")
     @click.option("--frame-id-qc", type=click.Choice(["strict", "relaxed"]), default="strict",
                   allow_from_autoenv=False, show_default=True,
-                  help="Keep trigger checks strict for external sync. Relaxed mode preserves recorded IDs, flags unreliable triggers and excludes verified repeated camera frames. Add --correct-camera-timing to realign delayed observations.")
+                  help="Keep strict for external sync. Relaxed mode flags unreliable IDs, excludes verified repeats and trims one trailing timestamp if all videos are one frame short. Add --correct-camera-timing to realign delayed observations.")
     @click.option("--correct-camera-timing", is_flag=True, allow_from_autoenv=False,
                   help="Pair one non-reference view when clocks and motion agree. Preserve the reference frame_id and clock. Log signed shifts in the merged TOML.")
     @click.option("--conservative-cable", is_flag=True, allow_from_autoenv=False,

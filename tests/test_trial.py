@@ -125,7 +125,7 @@ def test_compute_3d_keypoints_forwards_conversion_and_registration(tmp_path, mon
     )
     trial.compute_3d_keypoints("registration.toml", force=force)
     assert convert_call["args"] == ("2d", ["cam.avi"], 3, ["nose"], "registration.toml")
-    assert convert_call["kwargs"] == {"conda_env_name": "env", "force": force}
+    assert convert_call["kwargs"] == {"conda_env_name": "env", "force": force, "frame_id_qc": "strict"}
     assert register_call["args"] == ("registration.toml", str(tmp_path / "session"))
     assert register_call["kwargs"] == {
         "kpoints_save_dir": "3d", "intrinsics_matrix": "K",

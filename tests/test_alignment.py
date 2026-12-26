@@ -214,6 +214,19 @@ def test_good_alignment_passes_and_preserves_input(tmp_path):
     assert (f.folder / "ref.pkl.gz").read_bytes() == original
 
 
+@pytest.mark.parametrize("mode, trims", [("strict", [1, 1, 1]), ("relaxed", [1, 0, 1])])
+def test_shared_clock_requires_relaxed_qc_and_agreement(tmp_path, mode, trims):
+    f = fixture(tmp_path)
+    clock = tmp_path / "_proc/timestamps.txt"
+    write_clock(clock, np.arange(len(f.t) + 1) * 0.01)
+    original = clock.read_bytes()
+    f.options.update(frame_id_qc=mode, timestamp_trims=trims)
+    with pytest.raises(ValueError, match="timestamp rows|frame counts disagree"):
+        call(f)
+    assert clock.read_bytes() == original
+    assert not json.loads((f.folder / qc.REPORT).read_text())["published"]
+
+
 def test_errors_and_offsets_are_reported_separately(tmp_path):
     f = fixture(tmp_path, offset=-0.051, delay=5, translated=15.0)
     supply(f)

@@ -571,6 +571,51 @@ def test_synchronized_conversion_checks_input_and_decoded_lengths(tmp_path, monk
     assert not list(tmp_path.glob("*3d/*pkl.gz"))
 
 
+@pytest.mark.parametrize("predictions", [2, 3])
+def test_relaxed_conversion_uses_video_length_even_on_rerun(tmp_path, monkeypatch, predictions):
+    avi = tmp_path / "cam0.avi"
+    config = write_config(
+        tmp_path / "config.toml", depth_params={"snout": {"patch_radius": 0, "agg_func": 50}},
+    )
+    clock = tmp_path / "timestamps.txt"
+    clock.write_text("device_timestamp_ref\n0\n0.01\n0.02\n")
+    points = np.zeros((predictions, 1, 3))
+    points[:, 0, 2] = np.arange(predictions) / 10
+    cache, _ = write_2d_artifacts(tmp_path, "cam0", points, ["snout"])
+    frames = np.full((2, 2, 2), 10, dtype=np.float32)
+    monkeypatch.setattr(cc.vid.io, "AutoReader", lambda *a, **kw: FakeReader(frames))
+    monkeypatch.setattr(cc.vid.util, "fill_holes", lambda frame: frame)
+    monkeypatch.setattr(cc.joblib, "Parallel", lambda **kw: lambda jobs: [
+        func(*args, **kwargs) for func, args, kwargs in jobs
+    ])
+
+    def convert():
+        return cc.convert_2d_to_3d(
+            str(cache.parent), [str(avi)], 0, ["snout"], str(config), frame_id_qc="relaxed",
+        )
+
+    assert convert() == [1]
+    with pytest.warns(UserWarning, match="already computed"):
+        assert convert() == [1]
+    output = joblib.load(tmp_path / "_kpoints_v0_3d/cam0.pkl.gz")
+    assert_allclose(output[:, 0, 3], [0, 0.1])
+    assert_array_equal(joblib.load(cache), points)
+
+
+@pytest.mark.parametrize("frames, predictions", [(1, 3), (4, 3), (2, 1), (2, 4), (3, 2)])
+def test_relaxed_conversion_rejects_other_length_mismatches(tmp_path, monkeypatch, frames, predictions):
+    config = write_config(
+        tmp_path / "config.toml", depth_params={"snout": {"patch_radius": 0, "agg_func": 50}},
+    )
+    (tmp_path / "timestamps.txt").write_text("device_timestamp_ref\n0\n0.01\n0.02\n")
+    write_2d_artifacts(tmp_path, "cam0", np.zeros((predictions, 1, 3)), ["snout"])
+    reader = FakeReader(np.zeros((frames, 2, 2)))
+    monkeypatch.setattr(cc.vid.io, "AutoReader", lambda *a, **kw: reader)
+    with pytest.raises(ValueError, match="timestamp rows"):
+        cc.get_3d_kpoints(str(tmp_path / "cam0.avi"), str(config), frame_id_qc="relaxed")
+    assert reader.closed and not reader.ranges
+
+
 @pytest.mark.parametrize("unreadable", [True, False])
 def test_single_last_video_frame_is_preserved_or_reported(tmp_path, monkeypatch, unreadable):
     avi = tmp_path / "cam0.avi"

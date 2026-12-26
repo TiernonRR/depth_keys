@@ -1046,9 +1046,29 @@ def _publish_report(directory, report):
     os.replace(handle.name, path)
 
 
+def _stage_trimmed_clock(source, stage, videos):
+    """Give QC and both Markovids merges the same clock without editing the session."""
+    proc = stage / "_proc"
+    proc.mkdir()
+    for name in ("metadata.toml", "_bground"):
+        (stage / name).symlink_to((source / name).resolve())
+    for video in videos:
+        (proc / Path(video).name).symlink_to(Path(video).resolve())
+    with (
+        (source / "_proc/timestamps.txt").open(newline="") as src,
+        (proc / "timestamps.txt").open("w", newline="") as dst,
+    ):
+        reader = csv.reader(src)
+        writer = csv.writer(dst)
+        previous = next(reader)
+        for row in reader:
+            writer.writerow(previous)
+            previous = row
+
+
 def checked_registration(
     register, config_path, session, videos, mode, *, correct_camera_timing=False,
-    conservative_cable=False, frame_id_qc="strict", **kwargs
+    conservative_cable=False, frame_id_qc="strict", timestamp_trims=None, **kwargs
 ):
     """Check a supplied registration first, refitting once on supported three-view rigs."""
     if mode not in ("warn", "strict", "off"):
@@ -1101,46 +1121,57 @@ def checked_registration(
             transform_source="supplied" if path else "session_fit",
             refit_attempted=False,
         )
-        pairing = {}
-        t, good = check_clock(
-            source / "_proc/timestamps.txt", cameras, ref, report, pairing=pairing,
-            frame_id_qc=frame_id_qc, camera_files=dict(zip(cameras, videos, strict=True)),
-            correct_camera_timing=correct_camera_timing,
-        )
-        views, order = _load_views(
-            source,
-            kwargs["kpoints_save_dir"],
-            cameras,
-            config["incl_kpoints_fit_transform"],
-            len(t),
-        )
-        if conservative_cable:
-            from . import cable
-
-            cable.validate(config, order, cameras, t, pairing["frame_ids"],
-                           relaxed=frame_id_qc == "relaxed")
-        cols = [order.index(k) for k in report["nodes"]]
-        fit_views = {c: v[:, cols] for c, v in views.items()}
-        for name, plan in pairing["repeats"].items():
-            fit_views[name] = plan.take(fit_views[name])
-        idx = plan_pairing(
-            fit_views,
-            kwargs["intrinsics_matrix"],
-            good,
-            report,
-            pairing,
-            requested=correct_camera_timing,
-        )
-        timing = report["time_alignment"]
-        if pairing["repeats"] and timing["status"] == "declined":
-            raise ValueError("Alignment check requires review. " + timing["reason"])
-        maps, repeat_affected = repeats.finish(timing, pairing, idx)
-        report["issues"].extend(
-            msg for c, msg in pairing["alerts"].items() if c != timing.get("camera")
-        )
         with tempfile.TemporaryDirectory(dir=directory) as work:
             kwargs["alt_save_dir"] = work
             stage = Path(work)
+            trim = frame_id_qc == "relaxed" and any(timestamp_trims or ())
+            if trim:
+                if timestamp_trims != [1] * len(videos):
+                    raise ValueError("Camera frame counts disagree. Cannot trim a shared clock.")
+                LOG.warning("Omitting the final timestamp row missing from all camera videos")
+                _stage_trimmed_clock(source, stage, videos)
+                folder = source / "_proc" / kwargs["kpoints_save_dir"]
+                kwargs["kpoints_save_dir"] = str(folder.resolve())
+                source = stage
+                session = str(stage)
+            pairing = {}
+            t, good = check_clock(
+                source / "_proc/timestamps.txt", cameras, ref, report, pairing=pairing,
+                frame_id_qc=frame_id_qc, camera_files=dict(zip(cameras, videos, strict=True)),
+                correct_camera_timing=correct_camera_timing,
+            )
+            views, order = _load_views(
+                source,
+                kwargs["kpoints_save_dir"],
+                cameras,
+                config["incl_kpoints_fit_transform"],
+                len(t),
+            )
+            if conservative_cable:
+                from . import cable
+
+                cable.validate(config, order, cameras, t, pairing["frame_ids"],
+                               relaxed=frame_id_qc == "relaxed")
+            cols = [order.index(k) for k in report["nodes"]]
+            fit_views = {c: v[:, cols] for c, v in views.items()}
+            for name, plan in pairing["repeats"].items():
+                fit_views[name] = plan.take(fit_views[name])
+            idx = plan_pairing(
+                fit_views,
+                kwargs["intrinsics_matrix"],
+                good,
+                report,
+                pairing,
+                requested=correct_camera_timing,
+            )
+            timing = report["time_alignment"]
+            timing["timestamp_rows_trimmed"] = int(trim)
+            if pairing["repeats"] and timing["status"] == "declined":
+                raise ValueError("Alignment check requires review. " + timing["reason"])
+            maps, repeat_affected = repeats.finish(timing, pairing, idx)
+            report["issues"].extend(
+                msg for c, msg in pairing["alerts"].items() if c != timing.get("camera")
+            )
             if idx is not None or pairing["repeats"]:
                 kwargs["kpoints_save_dir"] = _stage_pairing(
                     source, kwargs["kpoints_save_dir"], stage, views, maps

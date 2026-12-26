@@ -123,7 +123,8 @@ def test_temporal_holes_and_review_stops():
         cable_fit.taper(raw, np.nan_to_num(raw), d)
 
 
-def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_path):
+@pytest.mark.parametrize("trim", [0, 1])
+def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_path, trim):
     """Use real gray FFV1 and a transparent mean in place of external registration."""
     import csv
     import json
@@ -183,6 +184,9 @@ def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_pat
         writer = csv.writer(f)
         writer.writerow(columns)
         writer.writerows(zip(*columns.values(), strict=True))
+        if trim:
+            writer.writerow([values[-1] for values in columns.values()])
+    clock = (proc / "timestamps.txt").read_bytes()
     rig = tmp_path / "fixed.toml"
     rig.write_text(toml.dumps(transforms))
     meta = dict(
@@ -195,12 +199,14 @@ def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_pat
     fault = None
 
     def merge(config_path, source, *, kpoints_save_dir, alt_save_dir, transforms_path, **options):
-        assert Path(config_path) == path and Path(source) == tmp_path
+        assert Path(config_path) == path
+        with (Path(source) / "_proc/timestamps.txt").open() as stream:
+            np.testing.assert_equal([float(row["device_timestamp_ref"]) for row in csv.DictReader(stream)], t)
         assert toml.load(transforms_path) == transforms
         out = Path(alt_save_dir)
         out.mkdir(exist_ok=True)
         incoming = {c: joblib.load(proc / kpoints_save_dir / (c + ".pkl.gz")) for c in cams}
-        second = Path(kpoints_save_dir).is_absolute()
+        second = Path(kpoints_save_dir).name == "repaired"
         calls.append(second)
         for c in cams:
             expected = original[c].copy()
@@ -228,6 +234,8 @@ def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_pat
             str(tmp_path),
             [str(proc / (c + ".avi")) for c in cams],
             "warn",
+            frame_id_qc="relaxed" if trim else "strict",
+            timestamp_trims=[trim] * len(cams),
             conservative_cable=True,
             transforms_path=str(rig),
             kpoints_save_dir=folder.name,
@@ -240,6 +248,8 @@ def test_checked_remerge_keeps_original_and_edits_only_the_occluded_view(tmp_pat
     assert calls == [False, True]
     result = folder / "merged_keypoints.h5"
     paired = toml.load(result.with_suffix(".toml"))
+    assert paired["time_alignment"]["timestamp_rows_trimmed"] == trim
+    assert (proc / "timestamps.txt").read_bytes() == clock
     info = paired["conservative_cable"]
     assert info["repaired_observations"] == 1 and info["suspect_points"] == 1
     assert info["recipe"] == "guard_tapered" and info["cameras"] == cams[::-1]

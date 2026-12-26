@@ -173,7 +173,7 @@ class Trial:
         if self.verbose:
             self.logger.info("Converting 2D keypoints to 3D...")
 
-        _ = convert_2d_to_3d(
+        trims = convert_2d_to_3d(
             self.keypoints2d_output_path,
             self.video_paths,
             self.version_num,
@@ -181,6 +181,7 @@ class Trial:
             registration_config_path,
             conda_env_name=self.conda_env_name,
             force=force,
+            frame_id_qc=frame_id_qc,
         )
 
         if self.verbose:
@@ -195,6 +196,7 @@ class Trial:
             use_data_dir,
             self.video_paths,
             alignment_check,
+            timestamp_trims=trims,
             correct_camera_timing=correct_camera_timing,
             frame_id_qc=frame_id_qc,
             conservative_cable=conservative_cable,

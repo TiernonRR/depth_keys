@@ -405,8 +405,15 @@ timestamps. Timing, motion and spatial checks must pass. Missing trigger
 columns are allowed. Malformed or negative IDs, reversed source indices,
 an invalid reference clock and ambiguous repeats still block publication.
 
-The merge keeps every reference row, the original reference clock and
-any available integer labels, including duplicates. No ID is synthesized.
+If every camera AVI has exactly one fewer frame than `_proc/timestamps.txt`
+has data rows, relaxed mode omits the last timestamp from the merge.
+This assumes the missing image was at the end. The original clock and 2D
+caches stay intact. Check `time_alignment.timestamp_rows_trimmed` in
+`alignment_qc.json` or `merged_keypoints.toml` for the number omitted.
+Unequal camera lengths, larger gaps and short reads during decoding still fail.
+
+The merge keeps the original reference times and any available integer
+labels for the retained rows, including duplicates. No ID is synthesized.
 Use the zero-based HDF5 `reference_row` within a recording. In the matching
 Segment export, join by `(session_uuid, reference_row)`. Check
 `time_alignment.frame_id_qc` in the TOML or QC report for `mode`, `status`
