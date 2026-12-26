@@ -89,7 +89,8 @@ def verify(name, video, indices, ids, device, host, t, tolerance_ms, *, correct)
 
     dt = np.diff(t)
     period = np.median(dt)
-    difference = np.diff(device) - dt
+    device_dt = np.diff(device)
+    difference = device_dt - dt
     change = np.rint(difference / period)
     lag = np.r_[0, np.cumsum(change)]
     late = lag == -1
@@ -97,13 +98,23 @@ def verify(name, video, indices, ids, device, host, t, tolerance_ms, *, correct)
     threshold = min(tolerance_ms / 1000, period / 4)
     # Reject a second lost slot, unrelated device steps and any attempt to
     # project a repeated observation across a real recording break.
-    if (
-        not np.all((lag == 0) | late)
-        or not np.array_equal(change < 0, repeated[1:])
-        or np.any(abs(dt[window] - period) > threshold)
-        or np.any(abs(difference - change * period) > threshold)
-    ):
-        raise ValueError(f"{name} repeated frame indices have ambiguous device timing")
+    problems = {
+        "camera is neither on time nor one frame behind": (lag[1:] != 0) & ~late[1:],
+        "clock step disagrees with frame repetition": (change < 0) != repeated[1:],
+        "irregular reference interval during delay": window & (abs(dt - period) > threshold),
+        "clock difference is not a whole frame": abs(difference - change * period) > threshold,
+    }
+    bad = np.flatnonzero(np.logical_or.reduce(list(problems.values())))
+    if len(bad):
+        i = bad[0]
+        reason = ", ".join(label for label, mask in problems.items() if mask[i])
+        raise ValueError(
+            f"{name} repeated frame indices have ambiguous device timing at AVI row {i + 1} "
+            f"(zero-based, first repeat at row {starts[0]}) because {reason}. "
+            f"Device step {device_dt[i] * 1000:.3f} ms, reference step {dt[i] * 1000:.3f} ms, "
+            f"period {period * 1000:.3f} ms, tolerance {threshold * 1000:.3f} ms, "
+            f"cumulative device shift {lag[i + 1]:+.0f} frames."
+        )
     if np.any(late & ~repeated) and not correct:
         raise ValueError("Reassigning observations after a repeat requires --correct-camera-timing")
 

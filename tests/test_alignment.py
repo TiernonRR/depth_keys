@@ -1523,10 +1523,20 @@ def test_repeat_proof_cannot_bypass_other_qc(tmp_path, fault):
         f.meta["transforms"][str((CAMS[2], REF))][1][0] = 30.0
     old = f.folder / "merged_keypoints.h5"
     old.write_bytes(b"prior")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc:
         call(f, "warn")
     assert old.read_bytes() == b"prior"
-    assert not json.loads((f.folder / qc.REPORT).read_text())["published"]
+    report = json.loads((f.folder / qc.REPORT).read_text())
+    assert not report["published"]
+    if fault in ("double", "break"):
+        assert report["error"] == str(exc.value)
+        assert "first repeat at row 100" in report["error"]
+        if fault == "double":
+            assert "AVI row 101" in report["error"]
+            assert "cumulative device shift -2 frames" in report["error"]
+        else:
+            assert "AVI row 200" in report["error"]
+            assert "Device step 18.000 ms, reference step 10.000 ms" in report["error"]
 
 
 def test_repeated_tail_has_no_pose_when_all_cameras_unavailable(tmp_path):
